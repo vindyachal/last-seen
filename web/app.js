@@ -3,8 +3,11 @@ const $ = id => document.getElementById(id);
 const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
 const icon = name => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), u = document.createElementNS('http://www.w3.org/2000/svg', 'use'); u.setAttribute('href', '#i-' + name); s.append(u); return s; };
 const label = (id, text) => { $(id).querySelector('span').textContent = text; };
+const remote = location.protocol === 'https:';           // on a phone: the app itself runs on the Mac
+const AWAY = remote ? 'I can\'t reach your Mac. Check that it\'s awake, on the same Wi-Fi, and that Last Seen is running.' : 'The app has stopped. Start it again with ./run.sh';
+const paired = r => { if (remote && r.status === 401) { location.reload(); throw Error('Pair this phone first.'); } return r; };
 const post = async (url, body) => {
-  let r; try { r = await fetch(url, { method: 'POST', body: body instanceof Blob ? body : JSON.stringify(body) }); } catch { throw Error('The app has stopped. Start it again with ./run.sh'); }
+  let r; try { r = paired(await fetch(url, { method: 'POST', body: body instanceof Blob ? body : JSON.stringify(body) })); } catch { throw Error(AWAY); }
   const d = await r.json(); if (!r.ok) throw Error(d.error || 'Something went wrong.'); return d;
 };
 
@@ -12,7 +15,7 @@ const post = async (url, body) => {
 let shown = null;
 function state(text, kind = '') { $('state').textContent = text; $('state').className = kind; }
 async function refresh() {
-  let s; try { s = await (await fetch('/api/status')).json(); } catch { return state('Stopped. Start again with ./run.sh', 'off'); }
+  let s; try { s = await paired(await fetch('/api/status')).json(); } catch { return state(remote ? 'Can\'t reach your Mac' : 'Stopped. Start again with ./run.sh', 'off'); }
   s.ready ? s.waiting ? state('Looking…', 'busy') : state('Ready') : state('Waking up…', 'busy');
   $('keep').textContent = s.keep_days ? `Camera memories are deleted after ${s.keep_days} days. Videos and photos stay until you delete them.` : 'Memories stay until you delete them.';
   const i = s.imports[s.imports.length - 1];
@@ -47,7 +50,7 @@ const view = document.body.classList;
 let seen = null, focused = false;            // the memory on screen, and whether questions are only about it
 function setFocus(on) {
   focused = !!(on && seen); $('focus').setAttribute('aria-pressed', focused);
-  $('q').placeholder = !focused ? 'Ask about what I\'ve seen' : seen.video ? 'Ask about this moment' : 'Ask about this picture';
+  $('q').placeholder = !focused ? 'Ask me anything' : seen.video ? 'Ask about this moment' : 'Ask about this picture';
   const v = $('proof').querySelector('video'); if (focused && v) v.pause();
 }
 function about() {                           // sent with a question: the picture, or the exact second of the video
@@ -116,7 +119,7 @@ async function wav(chunks, rate) {
   pcm.forEach((x, i) => v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, x)) * 32767, true));
   return new Blob([v]);
 }
-const micFail = () => fail(Error('I need the microphone. Allow it for Chrome, then try again.'));
+const micFail = () => fail(Error('I need the microphone. Allow it in your browser, then try again.'));
 function talkLook(on) { $('talk').classList.toggle('on', on); $('talk').style.setProperty('--loud', 0); $('hint').textContent = on ? 'Listening… I stop when you stop speaking.' : $('hands').checked ? 'Say “Hey, where are my keys?”' : HINT; }
 async function talkStart() {
   const t = take = { chunks: [], held: true, spoke: 0, quiet: 0, since: Date.now() }; talkLook(true); speechSynthesis.cancel(); talking = false;
@@ -156,25 +159,27 @@ function handsFree() {          // cut speech out of the sound, then ask the loc
 $('hands').onchange = async e => { if (!e.target.checked) { if (mic) mic.on = null; talkLook(false); return closeMic(); } try { await openMic(); handsFree(); talkLook(false); } catch { e.target.checked = false; micFail(); } };
 
 // ---- camera
-let cam = null, timer = 0, rec = null;
+let cam = null, timer = 0, rec = null, awake = null;
+async function stayAwake() { try { awake = await navigator.wakeLock.request('screen'); } catch {} }     // a phone stops filming when its screen goes off
+document.addEventListener('visibilitychange', () => { if (!document.hidden && cam) stayAwake(); });
 const live = text => { $('live').hidden = !text; $('live').textContent = text || ''; };
 async function openCam(id) {
-  stopCam(); cam = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, ...(id ? { deviceId: { exact: id } } : {}) } });
-  const v = $('cam'); v.srcObject = cam; await v.play(); v.hidden = false; clear(); view.add('watching');
+  stopCam(); cam = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, ...(id ? { deviceId: { exact: id } } : { facingMode: 'environment' }) } });
+  const v = $('cam'); v.srcObject = cam; await v.play(); v.hidden = false; clear(); view.add('watching'); stayAwake(); scrollTo({ top: 0, behavior: 'smooth' });
   const track = cam.getVideoTracks()[0], list = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
   $('which').replaceChildren(...list.map(d => el('option', { value: d.deviceId, textContent: d.label, selected: d.label === track.label }))); $('which').hidden = list.length < 2;
   return track;
 }
 function stopCam() {
-  clearInterval(timer); if (cam) cam.getTracks().forEach(t => t.stop()); cam = null; $('cam').hidden = true; view.remove('watching'); live('');
+  clearInterval(timer); if (awake) awake.release().catch(() => {}); awake = null; if (cam) cam.getTracks().forEach(t => t.stop()); cam = null; $('cam').hidden = true; view.remove('watching'); live('');
   $('start').disabled = $('rec').disabled = false; $('start').classList.remove('on'); $('rec').classList.remove('on'); label('start', 'Watch with camera'); label('rec', 'Record a video');
 }
-const camFail = () => { stopCam(); fail(Error('I need the camera. Allow it for Chrome, then try again.')); };
+const camFail = () => { stopCam(); fail(Error('I need the camera. Allow it in your browser, then try again.')); };
 async function startCam(id) {               // keeps watching: one picture a second goes to this computer
   const track = await openCam(id), v = $('cam'), c = el('canvas'); let busy = false;
   timer = setInterval(() => { if (busy) return; busy = true; c.width = v.videoWidth; c.height = v.videoHeight; c.getContext('2d').drawImage(v, 0, 0);
     c.toBlob(async b => { try { await fetch('/api/frame?camera=' + encodeURIComponent(track.label || 'Camera'), { method: 'POST', body: b }); } catch {} busy = false; }, 'image/jpeg', 0.9); }, 1000);
-  label('start', 'Stop watching'); $('start').classList.add('on'); $('rec').disabled = true; live('Watching. Keep this tab open.');
+  label('start', 'Stop watching'); $('start').classList.add('on'); $('rec').disabled = true; live(remote ? 'Watching. Keep this page open.' : 'Watching. Keep this tab open.');
 }
 async function record() {                   // a whole video, handed over when you press stop
   if (rec) return rec.stop();
@@ -197,3 +202,24 @@ async function sendVideo(blob, name, taken, photo) {
   try { await post(`/api/${photo ? 'photo' : 'video'}?name=${encodeURIComponent(name)}&taken=${taken}`, blob); refresh(); } catch (x) { $('import').textContent = x.message; }
 }
 $('file').onchange = async e => { const f = e.target.files[0]; if (f) await sendVideo(f, f.name, f.lastModified, f.type.startsWith('image/') || /\.(heic|heif)$/i.test(f.name)); e.target.value = ''; };
+
+// ---- on a phone, and connecting one
+if (remote) {
+  $('private').textContent = 'Everything stays on your phone and your Mac.';
+  const ios = /iPhone|iPad|Macintosh/.test(navigator.userAgent); $('home').hidden = matchMedia('(display-mode: standalone)').matches;
+  $('home').querySelector(ios ? '.android' : '.ios').remove();
+  addEventListener('pointerup', () => { if (window.speechSynthesis) speechSynthesis.speak(new SpeechSynthesisUtterance('')); }, { once: true });   // iPhones only speak after a first touch
+} else $('usephone').hidden = false;
+let phoneTimer = 0;
+function phoneShow(p) {
+  $('pairing').hidden = !p.code; if (p.code && $('qr').src !== p.qr) $('qr').src = p.qr;
+  $('bycode').replaceChildren(...(p.code ? ['Or open ', el('b', { textContent: p.url }), ' and type ', el('b', { textContent: p.code.slice(0, 3) + ' ' + p.code.slice(3) }), ...(p.other ? [`. If that address doesn't open, use ${p.other}`] : []), '.'] : []));
+  $('newcode').hidden = !!p.code; $('newcode').textContent = p.devices.length ? 'Connect another phone' : 'Show a new code';
+  $('devices').replaceChildren(...p.devices.map(d => el('p', {}, el('span', { textContent: `✓ ${d.name}, connected ${d.added}` }), el('button', { type: 'button', textContent: 'Remove', onclick: () => phoneDo('forget', d.id) }))));
+}
+async function phoneDo(what, id) { try { phoneShow(await post('/api/phone', { do: what, id })); } catch (x) { $('pairing').hidden = true; $('bycode').textContent = x.message; } }
+$('usephone').onclick = async () => { $('phone').showModal(); await phoneDo('on'); phoneTimer = setInterval(async () => { try { phoneShow(await (await fetch('/api/phone')).json()); } catch {} }, 1500); };
+$('phone').onclose = () => clearInterval(phoneTimer);
+$('phoneclose').onclick = () => $('phone').close();
+$('newcode').onclick = () => phoneDo('on');
+$('phoneoff').onclick = async () => { await phoneDo('off'); $('phone').close(); };

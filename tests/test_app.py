@@ -5,7 +5,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import server as s, origin, struct
+import server as s, origin, struct, phone, ssl, json, http.client, socket
 
 PIC = np.zeros((72, 128, 3), np.uint8)
 
@@ -162,6 +162,19 @@ class Origin(unittest.TestCase):
             self.assertRegex(origin.place(lat, lon), want)
         self.assertIn("km from", origin.place(0, -30))
 
+class Listening(unittest.TestCase):
+    def test_broken_speech_model_is_replaced_and_never_reported_as_silence(self):
+        class Fake:
+            def __init__(self, ok): self.ok = ok
+            def transcribe(self, *a, **k):
+                if not self.ok: raise s.EngineError("couldn't listen")
+                return [type("S", (), dict(text="hello"))]
+        real, s.time.sleep = s.time.sleep, lambda n: None; self.addCleanup(setattr, s.time, "sleep", real)
+        ears = s.Ears("."); made = [Fake(False), Fake(True)]; ears._load = lambda: made.pop(0)
+        self.assertEqual(ears._run(None), "hello"); self.assertEqual(ears._run(None), "hello")
+        ears = s.Ears("."); ears._load = lambda: Fake(False)
+        with self.assertRaises(s.EngineError): ears._run(None)
+
 class Privacy(unittest.TestCase):
     def test_only_our_own_page_is_answered(self):
         with tempfile.TemporaryDirectory() as d:
@@ -175,5 +188,56 @@ class Privacy(unittest.TestCase):
             self.assertEqual(code(Host="evil.example"), 403); self.assertEqual(code(Sec_Fetch_Site="cross-site"), 403)
             self.assertEqual(code("/pictures/..%2fmemory.db"), 404); self.assertEqual(code("/../server.py"), 404)
             web.shutdown(); web.server_close()
+
+class OnAPhone(unittest.TestCase):
+    @classmethod
+    def setUpClass(c):
+        c.tmp = tempfile.TemporaryDirectory(); c.app = s.App(s.Store(c.tmp.name), FakeBrain(), None, 0)
+        with socket.socket() as k: k.bind(("127.0.0.1", 0)); port = k.getsockname()[1]
+        s.Web.app = c.app; c.phone = s.PhoneWeb.pairing = phone.Phone(c.tmp.name, s.PhoneWeb, port); s.PhoneWeb.phone, s.PhoneWeb.port = None, port
+        c.phone.turn_on()
+    @classmethod
+    def tearDownClass(c): c.phone.turn_off(); c.tmp.cleanup()
+    def call(self, path, body=None, cookie=None, host="localhost", **h):
+        x = ssl.create_default_context(cafile=str(self.phone.dir / "last-seen.crt"))          # checks our certificate for real
+        k = http.client.HTTPSConnection("localhost", self.phone.port, context=x, timeout=10)
+        h = {a.replace("_", "-"): b for a, b in h.items()}; h["Host"] = f"{host}:{self.phone.port}"
+        if cookie: h["Cookie"] = cookie
+        k.request("GET" if body is None else "POST", path, None if body is None else json.dumps(body), h); r = k.getresponse(); data = r.read(); k.close(); return r.status, data, r.headers
+    def join(self):
+        self.phone.new_code(); r = self.call("/api/pair", dict(code=self.phone.code), User_Agent="iPhone"); self.assertEqual(r[0], 200); return r[2]["Set-Cookie"].split(";")[0], r[2]["Set-Cookie"]
+    def test_strangers_see_only_the_pairing_page(self):
+        self.app.store.add(time.time(), "Hall", "start", "A key.", ["key"], PIC); pic = self.app.store.recent(1)[0]["picture"]
+        self.assertIn(b"Connect this phone", self.call("/")[1])
+        for p in ("/api/status", f"/pictures/{pic}", "/index.html", "/app.js", "/api/phone", "/server.py", "/key.pem", "/phone.json"): self.assertEqual(self.call(p)[0], 401, p)
+        for p in ("/api/ask", "/api/delete", "/api/frame", "/api/video", "/api/photo", "/api/voice", "/api/phone"): self.assertEqual(self.call(p, dict(all=True))[0], 401, p)
+        self.assertEqual(self.call("/api/status", cookie="lastseen=guess")[0], 401); self.assertEqual(self.call("/api/status", cookie="lastseen=")[0], 401); self.assertGreater(self.app.store.count(), 0)
+    def test_paired_phone_can_use_it_until_removed(self):
+        cookie, full = self.join()
+        for part in ("Secure", "HttpOnly", "SameSite=Strict"): self.assertIn(part, full)
+        self.assertEqual(self.call("/api/status", cookie=cookie)[0], 200); self.assertIn(b"What I remember", self.call("/", cookie=cookie)[1])
+        self.assertEqual(self.call("/api/phone", cookie=cookie)[0], 404); self.assertEqual(self.call("/api/phone", dict(do="off"), cookie)[0], 404)       # only the Mac decides who is paired
+        self.assertEqual(self.call("/api/status", cookie=cookie, Origin="https://evil.example")[0], 403); self.assertEqual(self.call("/api/status", cookie=cookie, host="evil.example")[0], 403)
+        self.assertEqual(self.call("/api/status", cookie=cookie, Sec_Fetch_Site="cross-site")[0], 403)
+        self.assertNotIn(cookie.split("=")[1], self.phone.file.read_text())                      # only a fingerprint is stored
+        self.phone.forget(self.phone.info()["devices"][-1]["id"]); self.assertEqual(self.call("/api/status", cookie=cookie)[0], 401)
+    def test_codes(self):
+        self.phone.new_code(); right = self.phone.code; wrong = "000000" if right != "000000" else "111111"
+        self.assertEqual(self.call("/api/pair", dict(code=wrong))[0], 403); self.assertIsNotNone(self.phone.pair(right[:3] + " " + right[3:], "Android"))
+        self.assertIsNone(self.phone.pair(right, ""))                                               # works once
+        self.phone.new_code(); right = self.phone.code
+        for _ in range(phone.TRIES): self.phone.pair("x", "")
+        self.assertIsNone(self.phone.pair(right, "")); self.assertIsNone(self.phone.pair("", ""))
+        self.phone.new_code(); self.phone.until = time.time() - 1; self.assertIsNone(self.phone.pair(self.phone.code, ""))
+    def test_a_silent_visitor_does_not_block_others(self):
+        with socket.create_connection(("127.0.0.1", self.phone.port)): t = time.time(); self.assertEqual(self.call("/")[0], 200); self.assertLess(time.time() - t, 3)
+    def test_paired_phones_are_remembered_and_off_means_off(self):
+        cookie = self.join()[0]; self.phone.turn_off()
+        with self.assertRaises(OSError): self.call("/")
+        again = phone.Phone(self.tmp.name, s.PhoneWeb, self.phone.port); self.assertFalse(again.saved["on"]); self.assertIsNotNone(again.device(cookie.split("=")[1]))
+        self.phone.turn_on(); self.assertEqual(self.call("/api/status", cookie=cookie)[0], 200)
+    def test_qr_code_opens_the_right_page(self):
+        import base64; self.phone.new_code(); i = self.phone.info(); img = s.cv2.imdecode(np.frombuffer(base64.b64decode(i["qr"].split(",")[1]), np.uint8), 0)
+        self.assertEqual(s.cv2.QRCodeDetector().detectAndDecode(img)[0], f"https://{phone.host_name()}:{self.phone.port}/#{i['code']}")
 
 if __name__ == "__main__": unittest.main()

@@ -25,10 +25,25 @@ macOS may ask to install Apple's command line tools the first time you use Pytho
 - **What happens in it?** "Describe the video" tells the whole story. "What is happening at 14 seconds?" looks at that
   exact moment. Or pause a video, or open any picture, and ask about what is on the screen.
 - **Where and when was it taken?** Shows the town, GPS position and date saved in the file. The town is found without internet.
+- **Use on phone:** press it on the Mac and scan the code with your phone. See [below](#on-your-phone).
 - **Voice:** tap the microphone and speak, or hold it down. Or switch on *Listen for "Hey…"* and say "Hey, where are my keys?"
 - **Home cameras:** `./run.sh --camera "Hall=rtsp://user:password@192.168.1.20/stream"` (not yet tested with a real camera)
 
 Other options: `--keep-days 7` (0 keeps memories until you delete them), `--data FOLDER`, `--port 8765`.
+
+## On your phone
+
+Your phone opens the app over your home Wi-Fi. The AI and all memories stay on the Mac, so the Mac must be on, with its lid
+open and Last Seen running.
+
+1. On the Mac, press **Use on phone**. Scan the code with the phone's camera and open the link.
+2. The phone warns that it doesn't know this Mac. That is expected: the certificate was made on your Mac, not bought from a
+   company. iPhone: *Show Details*, then *visit this website*. Android: *Advanced*, then *Proceed*.
+3. For an icon, open **Put Last Seen on your home screen** on the phone page and follow the steps.
+
+Phone use is off until you press the button. A phone needs a 6-digit code once; a code works for 10 minutes, once, and is
+cancelled after 5 wrong tries. *Remove* disconnects a phone at once. It doesn't work away from home. Don't open port 8766
+on your router: this is made for a home network, not for the internet.
 
 ## How it works
 
@@ -44,13 +59,14 @@ disappeared. A small AI model mixed up memories when it was left to decide this 
 |---|---|
 | `server.py` | Notices changes, remembers, answers, and serves the local page |
 | `origin.py`, `places.tsv.gz` | Reads GPS and date from photos and videos; names the nearest town |
+| `phone.py` | Phone use: encrypted connection and pairing |
 | `web/` | The page: camera, microphone, answers |
 | `setup.sh`, `run.sh` | Install and start |
 | `tests/` | `PYTHONPATH=libs python3 -m unittest discover tests` (no AI model needed) |
 
 ## Privacy
 
-- The page answers only to this computer, and refuses requests from other websites and devices.
+- The page answers only to this computer and to phones you paired. It refuses other websites and devices.
 - GPS positions are read and named on this computer. Only if you click *Open in Apple Maps* is that position sent to Apple.
 - Sound is turned into text and thrown away. It is never saved.
 - Camera memories are deleted after 7 days. Videos and photos stay until you delete them.
@@ -72,13 +88,13 @@ disappeared. A small AI model mixed up memories when it was left to decide this 
   live camera pictures have none.
 - "What was I holding?" may name only one of several things.
 - It needs about 2.5 GB of free memory. If the AI engine runs out, the app restarts it once and then tells you.
+- Phone use has been tested with a simulated phone, not yet on many real ones.
 - Don't rely on it for safety, medicine or security.
 
 ## Next
 
 1. A week of real use, counting how often "where is…" is right. The goal is 8 out of 10.
-2. Use from a phone at home, with a secure connection and a pairing code.
-3. Understand speech in recorded videos.
+2. Understand speech in recorded videos.
 
 ## Licence
 

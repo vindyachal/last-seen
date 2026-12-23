@@ -1,22 +1,24 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Last Seen</title><link rel="icon" href="data:,">
-<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="style.css"></head><body>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><link rel="stylesheet" href="style.css"><link rel="manifest" href="app.webmanifest"><link rel="apple-touch-icon" href="icon.png">
+<meta name="theme-color" content="#12352b"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Last Seen"></head><body>
 <svg hidden><defs>
   <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
   <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 20V5M5.5 11 12 4.5l6.5 6.5"/></symbol>
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
   <symbol id="i-rec" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4" fill="currentColor"/></symbol>
   <symbol id="i-add" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M12 9v6M9 12h6"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M11 18.5h2"/></symbol>
   <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
 </defs></svg>
 
 <header><h1><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle class="hole" cx="12" cy="12" r="3.5"/><path d="m18.5 18.5 9 9m-4.5-4.5 3-3"/></svg>Last Seen</h1>
-  <p id="state" role="status">Starting…</p></header>
+  <div id="right"><button id="usephone" type="button" hidden><svg><use href="#i-phone"/></svg><span>Use on phone</span></button><p id="state" role="status">Starting…</p></div></header>
 
 <main>
   <section id="stage" aria-label="Picture">
     <div id="welcome"><h2>Show me anything.<br>Then ask.</h2>
-      <p>Add a video or photo, or let me watch with your camera. I can find things, tell you what happened, and say where a photo was taken. Nothing leaves this computer.</p>
+      <p>Add a video or photo, or let me watch with your camera. I can find things, tell you what happened, and say where a photo was taken. <span id="private">Nothing leaves this computer.</span></p>
       <div id="tips"></div></div>
     <video id="cam" muted playsinline hidden></video>
     <article id="answer" hidden aria-live="polite">
@@ -29,7 +31,7 @@
   </section>
 
   <form id="ask"><label for="q" class="sr">Ask a question</label>
-    <input id="q" autocomplete="off" placeholder="Ask about what I've seen">
+    <input id="q" autocomplete="off" placeholder="Ask me anything">
     <button id="send" class="round" aria-label="Ask"><svg><use href="#i-send"/></svg></button>
     <button id="talk" type="button" class="round" aria-label="Ask by voice"><svg><use href="#i-mic"/></svg></button></form>
   <p id="hint" role="status">Tap the microphone and speak, or hold it down.</p>
@@ -44,6 +46,23 @@
   </section>
   <div id="job" hidden><div><p id="import" role="status"></p><button id="open" type="button" hidden>Show it</button></div><i><b id="bar"></b></i></div>
 
+  <details id="home" hidden><summary>Put Last Seen on your home screen</summary>
+    <div class="ios"><p>An iPhone only opens the icon after you trust this Mac once:</p>
+      <ol><li><a href="/last-seen.crt">Download the certificate</a> and choose <b>Allow</b>.</li><li>Open <b>Settings</b>, tap <b>Profile Downloaded</b>, then <b>Install</b>.</li>
+        <li>In <b>Settings › General › About › Certificate Trust Settings</b>, switch on <b>Last Seen</b>.</li><li>Back in Safari, tap <b>Share</b>, then <b>Add to Home Screen</b>.</li>
+        <li>The icon may ask for a new code. Press <b>Use on phone</b> on your Mac to get one.</li></ol>
+      <p>This certificate works only for this Mac. The key that could make others was thrown away.</p></div>
+    <p class="android">In Chrome, open the menu <b>⋮</b> and choose <b>Add to Home screen</b>.</p></details>
+
   <section id="past"><div class="top"><h2>What I remember</h2><button id="wipe" type="button">Delete everything</button></div>
     <div id="list"></div><p id="keep"></p></section>
-</main><script src="app.js"></script></body></html>
+</main>
+<dialog id="phone" aria-labelledby="phonetitle"><button id="phoneclose" type="button" class="round" aria-label="Close"><svg><use href="#i-x"/></svg></button>
+  <h2 id="phonetitle">Use on your phone</h2>
+  <div id="pairing"><img id="qr" alt="QR code to open Last Seen on your phone">
+    <ol><li>Connect your phone to the same Wi-Fi as this Mac.</li><li>Scan this with the phone's camera and open the link.</li>
+      <li>Your phone will warn that it doesn't know this Mac. That is expected. On iPhone choose <b>Show Details</b>, then <b>visit this website</b>. On Android choose <b>Advanced</b>, then <b>Proceed</b>.</li></ol></div>
+  <p id="bycode"></p><button id="newcode" type="button" hidden>Connect another phone</button>
+  <div id="devices"></div><p id="phonenote">Phones reach this Mac directly over your Wi-Fi, encrypted. This Mac stays awake while phone use is on and its lid is open.</p>
+  <button id="phoneoff" type="button">Switch off phone use</button></dialog>
+<script src="app.js"></script></body></html>

@@ -4,7 +4,8 @@
   camera frame -> notice a change -> describe it (local vision model) -> save picture + words
   question (typed or spoken) -> search the memories -> answer + the picture from that moment
 
-Everything runs on this computer. The web page is only reachable from this computer.
+Everything runs on this computer. The web page is only reachable from this computer, and from phones you pair
+after switching that on (phone.py).
 """
 import argparse, json, os, re, secrets, socket, sqlite3, struct, subprocess, sys, tempfile, threading, time, urllib.request
 from datetime import datetime, timedelta
@@ -17,6 +18,7 @@ import cv2
 import numpy as np
 
 import origin
+import phone
 
 HERE = Path(__file__).resolve().parent
 MODEL = "Qwen3VL-2B-Instruct-Q4_K_M.gguf"
@@ -402,15 +404,31 @@ class Ears:
     def __init__(self, models):
         self.path, self.model, self.lock = str(Path(models) / WHISPER), None, threading.Lock()
 
+    def _load(self):
+        import _pywhispercpp as pw
+        from pywhispercpp.model import Model
+
+        class Checked(Model):                            # the library itself ignores failures and returns no words
+            def _transcribe(self, audio, n_processors=None):
+                if pw.whisper_full(self._ctx, self._params, audio, audio.size) != 0:
+                    raise EngineError("I couldn't listen, probably because this Mac is short of memory. Close other apps and try again.")
+                return Model._get_segments(self._ctx, 0, pw.whisper_full_n_segments(self._ctx))
+        return Checked(self.path, print_progress=False, print_realtime=False, redirect_whispercpp_logs_to=None)
+
     def _run(self, pcm):
         with self.lock:
             errors, quiet = os.dup(2), os.open(os.devnull, os.O_WRONLY)
             os.dup2(quiet, 2); os.close(quiet)           # this library is noisy, and doesn't bring error messages back by itself
             try:
-                if self.model is None:
-                    from pywhispercpp.model import Model
-                    self.model = Model(self.path, print_progress=False, print_realtime=False, redirect_whispercpp_logs_to=None)
-                return " ".join(s.text for s in self.model.transcribe(pcm, language="auto", translate=True))
+                for again in (False, True):
+                    try:
+                        if self.model is None: self.model = self._load()
+                        return " ".join(s.text for s in self.model.transcribe(pcm, language="auto", translate=True))
+                    except EngineError:                  # after one failure it stays broken, so start it afresh
+                        self.model = None
+                        os.write(errors, b"Speech recognition failed. Restarting it.\n")
+                        if again: raise
+                        time.sleep(1)
             finally:
                 os.dup2(errors, 2); os.close(errors)
 
@@ -515,8 +533,13 @@ class App:
     def __init__(self, store, brain, ears, keep_days):
         self.store, self.brain, self.ears, self.keep_days = store, brain, ears, keep_days
         self.jobs, self.watchers, self.busy, self.imports, self.lock = Queue(), {}, None, {}, threading.Lock()
-        for work in (self._worker, self._cleaner, *([ears.warm_up] if ears else [])):
+        for work in (self._worker, self._cleaner, *([self._warm_up] if ears else [])):
             threading.Thread(target=work, daemon=True).start()
+
+    def _warm_up(self):
+        while not self.brain.ready(): time.sleep(0.5)    # one after the other: loading both at once can run out of graphics memory
+        try: self.ears.warm_up()
+        except EngineError as e: print(e, flush=True)
 
     # ---- seeing
     def frame(self, camera, img, ts=None):
@@ -804,7 +827,9 @@ def watch_stream(app, name, url):
 class Web(BaseHTTPRequestHandler):
     app, port, protocol_version = None, 0, "HTTP/1.1"
     TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".jpg": "image/jpeg",
-             ".mp4": "video/mp4", ".mov": "video/quicktime", ".m4v": "video/mp4", ".webm": "video/webm"}
+             ".mp4": "video/mp4", ".mov": "video/quicktime", ".m4v": "video/mp4", ".webm": "video/webm", ".png": "image/png",
+             ".webmanifest": "application/manifest+json", ".crt": "application/x-x509-ca-cert"}
+    phone = None
 
     def log_message(self, *a): pass
 
@@ -829,9 +854,10 @@ class Web(BaseHTTPRequestHandler):
         if not self.allowed(): return self.reply(403, {"error": "not allowed"})
         path = urlparse(self.path).path
         if path == "/api/status": return self.reply(200, self.app.status())
+        if path == "/api/phone" and self.phone: return self.reply(200, self.phone.info())
         if path == "/": path = "/index.html"
         m = re.fullmatch(r"/(pictures|videos)/([\w-]+\.\w+)", path)
-        f = self.app.store.dir / m[1] / m[2] if m else HERE / "web" / path[1:] if re.fullmatch(r"/[\w-]+\.(html|js|css)", path) else None
+        f = self.app.store.dir / m[1] / m[2] if m else HERE / "web" / path[1:] if re.fullmatch(r"/[\w-]+\.(html|js|css|png|webmanifest)", path) else None
         if not f or not f.is_file(): return self.reply(404, {"error": "not found"})
         self.send_file(f)
 
@@ -860,7 +886,7 @@ class Web(BaseHTTPRequestHandler):
             if url.path == "/api/frame":
                 img = cv2.imdecode(np.frombuffer(body, np.uint8), cv2.IMREAD_COLOR) if body else None
                 if img is None: return self.reply(400, {"error": "not a picture"})
-                self.app.frame(arg.get("camera", "Camera")[:40], img)
+                self.app.frame(self.camera(arg.get("camera", "Camera"))[:40], img)
                 return self.reply(200, {})
             if url.path == "/api/ask":
                 q = json.loads(body)
@@ -879,6 +905,15 @@ class Web(BaseHTTPRequestHandler):
                     heard = m[1]
                 if not heard: return self.reply(200, dict(question="", answer="Sorry, I didn't hear a question.", found=False, memory=None))
                 return self.reply(200, self.app.ask(heard, *self.focus(arg)))
+            if url.path == "/api/phone" and self.phone:
+                q = json.loads(body); do = q["do"]
+                try:
+                    if do == "on": self.phone.turn_on(); self.phone.new_code()
+                    elif do == "off": self.phone.turn_off()
+                    elif do == "forget": self.phone.forget(str(q["id"]))
+                except (OSError, subprocess.SubprocessError) as e:
+                    return self.reply(503, {"error": f"I couldn't switch on phone use: {e}"})
+                return self.reply(200, self.phone.info())
             if url.path == "/api/delete":
                 i = json.loads(body)
                 n = self.app.store.delete() if i.get("all") is True else self.app.store.delete("id=?", (int(i["id"]),))
@@ -888,6 +923,8 @@ class Web(BaseHTTPRequestHandler):
             self.reply(400, {"error": str(e)})
         except EngineError as e:
             self.reply(503, {"error": str(e)})
+
+    def camera(self, name): return name
 
     @staticmethod
     def focus(q):
@@ -918,12 +955,54 @@ class Web(BaseHTTPRequestHandler):
         self.reply(200, dict(name=name))
 
 
+class PhoneWeb(Web):
+    """The same page for phones: encrypted, and only for paired ones. 'pairing' is the phone.Phone in use."""
+    pairing = None
+    OPEN = {"/pair.html", "/pair.js", "/style.css", "/icon.png", "/app.webmanifest"}      # nothing private in these
+
+    def device(self):
+        m = re.search(r"(?:^|;\s*)lastseen=([\w-]+)", self.headers.get("Cookie", ""))
+        return self.pairing.device(m[1]) if m else None
+
+    def ours(self):
+        hosts, origin = self.pairing.hosts(), self.headers.get("Origin")
+        return self.headers.get("Host", "").lower() in hosts and (origin is None or urlparse(origin).netloc.lower() in hosts)
+
+    def camera(self, name): return f"{self.device()['name']} {name}"
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if not self.ours(): return self.reply(403, {"error": "not allowed"})
+        if path == "/last-seen.crt": return self.send_file(self.pairing.dir / "last-seen.crt")
+        if path in self.OPEN: return self.send_file(HERE / "web" / path[1:])
+        if not self.device():
+            return self.send_file(HERE / "web" / "pair.html") if path == "/" else self.reply(401, {"error": "Pair this phone first."})
+        if path == "/": return self.send_file(HERE / "web" / "index.html")
+        super().do_GET()
+
+    def do_POST(self):
+        path, length = urlparse(self.path).path, int(self.headers.get("Content-Length") or 0)
+        if self.ours() and path == "/api/pair" and length < 1000:
+            try: token = self.pairing.pair(json.loads(self.rfile.read(length))["code"], self.headers.get("User-Agent", ""))
+            except (ValueError, KeyError, TypeError): token = None
+            if not token: return self.reply(403, {"error": "That code isn't right, or it's too old. Get a new one on your Mac."})
+            return self.reply(200, {}, extra=[("Set-Cookie", f"lastseen={token}; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Strict")])
+        if not self.ours() or not self.device():
+            self.close_connection = True
+            return self.reply(401, {"error": "Pair this phone first."})
+        super().do_POST()
+
+    def allowed(self):
+        return self.ours() and self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none") and self.device() is not None
+
+
 def main():
     p = argparse.ArgumentParser(description="Last Seen: a private camera memory you can ask questions.")
     p.add_argument("--data", default=HERE / "data", help="where pictures and memories are kept")
     p.add_argument("--models", default=HERE / "models")
     p.add_argument("--engine", default=HERE / "engine", help="folder with llama-server")
     p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--phone-port", type=int, default=8766, help="used only after you switch on phone use")
     p.add_argument("--keep-days", type=float, default=7, help="delete camera memories after this many days (0 = never)")
     p.add_argument("--camera", action="append", default=[], metavar="NAME=RTSP_URL", help="a home camera; can be repeated")
     a = p.parse_args()
@@ -939,6 +1018,11 @@ def main():
             name, _, url = c.partition("=")
             threading.Thread(target=watch_stream, args=(app, name, url), daemon=True).start()
         Web.app, Web.port = app, a.port
+        Web.phone = PhoneWeb.pairing = phone.Phone(store.dir, PhoneWeb, a.phone_port)
+        PhoneWeb.phone, PhoneWeb.port = None, a.phone_port       # phones can't change who is paired
+        if Web.phone.saved["on"]:
+            try: Web.phone.turn_on(); print(f"Phones can connect at {Web.phone.info()['url']}", flush=True)
+            except (OSError, subprocess.SubprocessError) as e: print(f"Phone use could not start: {e}", flush=True)
         print(f"Last Seen is running. Open http://localhost:{a.port} in Chrome. Press Ctrl+C to stop.", flush=True)
         web.serve_forever()
     except KeyboardInterrupt:
