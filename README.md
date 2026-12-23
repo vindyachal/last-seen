@@ -1,14 +1,13 @@
 # Last Seen
 
-A private camera memory you can ask questions, by typing or by voice.
+Show it a video, a photo or your camera. Then ask questions, by typing or by voice.
 
 > **You:** "Hey, where did I put my glasses?"
 > **Last Seen:** "I last saw the glasses today at 15:01, on a textured surface…" *(and shows the picture)*
 
-It watches a camera or a recorded video, notices what changes, and keeps a picture and a short description of each
-moment. **Everything runs on your Mac.** No picture, video or sound is sent to the internet.
+It looks at videos, photos or a live camera, and keeps a picture and a short description of each moment. **Everything runs on your Mac.** No picture, video or sound is sent to the internet.
 
-![Last Seen answering a question about a test room](docs/screenshot.png)
+![Last Seen answering a question about a made-up test photo](docs/screenshot.png)
 
 **Status: early test version.** It has been tested with a made-up room scene, not yet with weeks of real life.
 
@@ -20,9 +19,13 @@ macOS may ask to install Apple's command line tools the first time you use Pytho
     ./setup.sh      # once: downloads the AI models (1.7 GB) and tools
     ./run.sh        # starts the app and opens http://localhost:8765
 
-- **Camera:** press *Start camera* and allow it. Keep that tab open.
-- **Recorded video:** choose a video from your phone. Answers play it from the right moment.
-- **Voice:** hold *Hold to talk*, or tick *Listen for "Hey…"* and say "Hey, where are my keys?"
+- **Watch with camera:** remembers moments while the tab is open: things put down or taken away, and what people hold.
+- **Record a video:** saves a whole video from your camera. Show each thing for 3 seconds or more, then ask about it.
+- **Add a video or photo:** from your phone, including iPhone HEIC photos. Answers play a video from the right moment.
+- **What happens in it?** "Describe the video" tells the whole story. "What is happening at 14 seconds?" looks at that
+  exact moment. Or pause a video, or open any picture, and ask about what is on the screen.
+- **Where and when was it taken?** Shows the town, GPS position and date saved in the file. The town is found without internet.
+- **Voice:** tap the microphone and speak, or hold it down. Or switch on *Listen for "Hey…"* and say "Hey, where are my keys?"
 - **Home cameras:** `./run.sh --camera "Hall=rtsp://user:password@192.168.1.20/stream"` (not yet tested with a real camera)
 
 Other options: `--keep-days 7` (0 keeps memories until you delete them), `--data FOLDER`, `--port 8765`.
@@ -40,6 +43,7 @@ disappeared. A small AI model mixed up memories when it was left to decide this 
 | File | What it does |
 |---|---|
 | `server.py` | Notices changes, remembers, answers, and serves the local page |
+| `origin.py`, `places.tsv.gz` | Reads GPS and date from photos and videos; names the nearest town |
 | `web/` | The page: camera, microphone, answers |
 | `setup.sh`, `run.sh` | Install and start |
 | `tests/` | `PYTHONPATH=libs python3 -m unittest discover tests` (no AI model needed) |
@@ -47,8 +51,9 @@ disappeared. A small AI model mixed up memories when it was left to decide this 
 ## Privacy
 
 - The page answers only to this computer, and refuses requests from other websites and devices.
+- GPS positions are read and named on this computer. Only if you click *Open in Apple Maps* is that position sent to Apple.
 - Sound is turned into text and thrown away. It is never saved.
-- Camera memories are deleted after 7 days. Imported videos stay until you delete them.
+- Camera memories are deleted after 7 days. Videos and photos stay until you delete them.
 - *Delete everything* removes all pictures, videos and descriptions.
 - Pictures are **not encrypted**. Anyone who can open the `data` folder can see them.
 - Tell the people around you, and get their agreement, before you leave a camera running. Recording rules differ by place.
@@ -60,7 +65,13 @@ disappeared. A small AI model mixed up memories when it was left to decide this 
 - It doesn't know whose keys they are, or who took them.
 - It sees recorded videos but doesn't listen to them yet.
 - Answers are in English. Spoken questions in other languages are translated first, with mixed results.
-- A busy scene is processed more slowly than it happens: each change takes about 10 seconds on an M1.
+- It isn't instant. On an M1, each look takes 5 to 10 seconds, so quick actions can be missed while watching. A recorded
+  video takes about twice its length to process.
+- Descriptions come from a small AI model. It can misname things or miscount people, so check the picture.
+- A place is only given when the file has GPS. WhatsApp and some sharing options remove it. Videos recorded in this app and
+  live camera pictures have none.
+- "What was I holding?" may name only one of several things.
+- It needs about 2.5 GB of free memory. If the AI engine runs out, the app restarts it once and then tells you.
 - Don't rely on it for safety, medicine or security.
 
 ## Next

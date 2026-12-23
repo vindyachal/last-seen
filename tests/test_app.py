@@ -5,7 +5,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import server as s
+import server as s, origin, struct
 
 PIC = np.zeros((72, 128, 3), np.uint8)
 
@@ -39,6 +39,14 @@ class Watching(unittest.TestCase):
     def test_passing_hand_is_not_a_change(self):
         ev = self.run_frames([room()] * 5 + [room((1200 - 90 * i, 300, 20)) for i in range(12)] + [room()] * 6)
         self.assertNotIn("change", [e["kind"] for e in ev])
+    def test_constant_movement_is_looked_at_often(self):
+        ev = self.run_frames([room()] + [room((100 + 80 * (i % 8), 300, 20)) for i in range(30)])
+        self.assertGreaterEqual([e["kind"] for e in ev].count("activity"), 5)
+    def test_waits_when_the_computer_is_behind(self):
+        seen, load = [], [9]; w = s.Watcher("cam", seen.append, lambda: load[0]); key = room((600, 400, 250))
+        for i, f in enumerate([room()] * 3 + [key] * 8): w.feed(f, 1000 + i)
+        self.assertEqual([e["kind"] for e in seen], ["start"])
+        load[0] = 0; w.feed(key, 1020); self.assertIn("change", [e["kind"] for e in seen])     # nothing was lost
     def test_lights_dimming_is_not_a_change(self):
         ev = self.run_frames([np.full((720, 1280, 3), 160 - 5 * min(i, 16), np.uint8) for i in range(25)])
         self.assertEqual([e["kind"] for e in ev], ["start"])
@@ -61,9 +69,62 @@ class Remembering(unittest.TestCase):
         self.assertEqual(self.app.ask("key?")["memory"]["id"], n)
     def test_never_seen(self):
         self.add(60, "A monkey toy.", ["monkey"]); a = self.app.ask("where is my key"); self.assertFalse(a["found"]); self.assertIsNone(a["memory"])
+    def test_what_questions_are_not_treated_as_where(self):
+        self.add(60, "A person holding a key.", ["key"]); self.brain.thing = "object"; calls = []
+        real = self.brain.ask; self.brain.ask = lambda p, *a, **k: calls.append(p) or (real(p) if len(calls) == 1 else dict(found=True, id=1, answer="A key."))
+        self.brain.tidy = s.Brain.tidy
+        self.assertEqual(self.app.ask("What was the person holding?")["answer"], "A key.")
     def test_word_matching(self):
         for text, name, want in [("a smartphone", "phone", True), ("monkey", "key", False), ("two keys", "key", True), ("reading glasses", "glasses", True), ("a glass of water", "glasses", False), ("a box", "boxes", True), ("", "key", False)]:
             self.assertEqual(s.mentions(text, name), want, (text, name))
+    def test_times_in_a_question(self):
+        for text, want in [("what happens at 14 seconds", (14, True)), ("at 1 minute and 5 seconds", (65, True)), ("what is at 1:05 in the video", (65, True)), ("what happened at 15:35", (935, False)),
+                           ("at 3:35 pm", (None, False)), ("the last 30 seconds", (None, False)), ("20 seconds ago", (None, False)), ("where are my keys", (None, False))]:
+            self.assertEqual(s.asked_time(text), want, text)
+    def test_simple_wording(self):
+        for a, b in [("Hey, where did I put my glasses?", "Where are the glasses?"), ("where have I kept my phone", "Where is the phone?"), ("What is on my table?", "What is on the table?")]: self.assertEqual(s.plainly(a), b)
+    def look(self, question, about=None, at=None):
+        self.brain.look = lambda img, q: "looked"; self.brain.tell = lambda frames: f"story of {len(frames)}"
+        return self.app.look_again(question, question, about, at)
+    def test_questions_about_a_photo_a_moment_or_a_whole_video(self):
+        self.assertIn("don't have a video", self.look("Describe the video")["answer"])
+        cam = self.add(50, "A cup.", ["cup"])
+        photo = self.store.add(self.now, "a.jpg", "photo", "A dog.", ["dog"], PIC)
+        for at in (2, 5, 8): self.store.add(self.now + at, "v.mp4", "video", "A room.", ["room"], PIC, video="v.mp4", at=at)
+        self.assertEqual(self.look("Describe the video")["answer"], "story of 3")
+        self.assertEqual(self.look("What is in the photo?")["memory"]["id"], photo)
+        self.assertEqual(self.look("Is it red?", cam)["memory"]["id"], cam)
+        self.assertEqual(self.look("What is happening at 6 seconds?")["memory"]["at"], 5)      # no video file: nearest picture
+        real, s.frame_at = s.frame_at, lambda path, t: PIC; self.addCleanup(setattr, s, "frame_at", real)
+        a = self.look("What is happening at 6 seconds?"); self.assertEqual((a["answer"], a["memory"]["at"]), ("looked", 6))
+        self.assertEqual(self.look("What is this?", 4, 7.5)["memory"]["at"], 7.5)
+        for q in ("Where are my keys?", "Where are my keys now?", "What happened today?", "What happened at 15:35?", "What was I holding in the video?", "What happened to my keys in the video?"): self.assertIsNone(self.look(q), q)
+    def test_what_do_you_see_now(self):
+        self.assertIsNone(self.look("What do you see?")); self.app.frame("cam", room())
+        self.assertEqual(self.look("What is happening around me right now?")["answer"], "looked")
+    def test_photos_stay_and_stories_go_with_their_video(self):
+        i = self.store.add(self.now, "v", "video", "A.", [], PIC, video="v.mp4", at=1); (self.store.dir / "videos" / "v.mp4").write_bytes(b"x")
+        self.store.story("v.mp4", "Told."); self.assertEqual(self.store.story("v.mp4"), "Told."); self.store.delete("id=?", (i,)); self.assertIsNone(self.store.story("v.mp4"))
+    def test_where_and_when_a_photo_was_taken(self):
+        self.assertIn("Add a photo", self.look("Where was the photo taken?")["answer"])
+        plain = self.store.add(self.now, "a.jpg", "photo", "A dog.", ["dog"], PIC); self.assertIn("no GPS", self.look("Where was this photo taken?")["answer"])
+        self.assertIn("no date", self.look("When was this photo taken?")["answer"])
+        ts, info = self.app.origin((48.8584, 2.2945, 1715934600), 5); self.assertEqual(ts, 1715934600)
+        self.store.add(ts, "b.jpg", "photo", "A tower.", ["tower"], PIC, taken_at=info)
+        for q in ("Where was the photo taken?", "where is photo from", "What is the latitude and longitude?", "Which city was this photo taken in?", "gps location of the picture"):
+            a = self.look(q)["answer"]; self.assertIn("Paris", a, q); self.assertIn("48.85840° N, 2.29450° E", a)
+        self.assertIn("17 May 2024", self.look("When was the photo taken?")["answer"]); self.assertIn("no GPS", self.look("Where is this?", plain)["answer"])
+        for q in ("Where is my picture frame?", "Where are my keys?", "When did I take my medicine?"): self.assertIsNone(self.look(q), q)
+        self.assertEqual(len(self.store.search(["paris"])), 1)
+    def test_older_memories_still_open(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            db = sqlite3.connect(d + "/memory.db"); db.execute("create table memory(id integer primary key autoincrement, ts real, camera text, kind text, summary text, items text, gone text, picture text, closeup text, video text, at real)")
+            db.execute("insert into memory values(1,5,'Hall','start','A key.','key','','x.jpg',null,null,null)"); db.commit(); db.close()
+            self.assertIsNone(self.app.card(s.Store(d).get(1))["gps"])
+    def test_photo_formats(self):
+        for ext in (".jpg", ".png", ".webp"): self.assertEqual(s.read_photo(s.cv2.imencode(ext, room())[1].tobytes(), self.tmp.name).shape, (720, 1280, 3))
+        self.assertIsNone(s.read_photo(b"not a photo", self.tmp.name)); self.assertIsNone(s.read_photo(b"", self.tmp.name))
     def test_delete_removes_pictures(self):
         i = self.add(1, "A key.", ["key"]); self.assertEqual(len(list((self.store.dir / "pictures").glob("[!.]*"))), 2)
         self.store.delete("id=?", (i,)); self.assertEqual(list((self.store.dir / "pictures").glob("[!.]*")), []); self.assertEqual(self.store.search(["key"]), [])
@@ -71,6 +132,35 @@ class Remembering(unittest.TestCase):
         now = datetime(2026, 12, 23, 15, 0); h = lambda t: tuple(datetime.fromtimestamp(x).strftime("%d %H") for x in s.period(t, now))
         self.assertEqual(h("what happened yesterday evening"), ("22 17", "22 22")); self.assertEqual(h("last 2 hours"), ("23 13", "23 15"))
         self.assertEqual(s.period("where are my keys", now), (None, None))
+
+def exif(lat, lon, ns="N", ew="E", e="<", date=b"2024:05:17 09:30:00"):
+    """The information part of a photo, as a phone writes it."""
+    P = lambda f, *a: struct.pack(e + f, *a)
+    dms = lambda v: P("6I", int(v), 1, int(v * 60 % 60), 1, round(v * 3600 % 60 * 1000), 1000)
+    top = P("H", 2) + P("HHII", 0x8769, 4, 1, 38) + P("HHII", 0x8825, 4, 1, 56 + len(date) + 1) + P("I", 0)
+    sub = P("H", 1) + P("HHII", 0x9003, 2, len(date) + 1, 56) + P("I", 0) + date + b"\0"
+    g = 56 + len(date) + 1; d = g + 2 + 48 + 4
+    gps = P("H", 4) + P("HHI", 1, 2, 2) + ns.encode() + b"\0\0\0" + P("HHII", 2, 5, 3, d) + P("HHI", 3, 2, 2) + ew.encode() + b"\0\0\0" + P("HHII", 4, 5, 3, d + 24) + P("I", 0)
+    return b"Exif\0\0" + (b"II*\0" if e == "<" else b"MM\0*") + P("I", 8) + top + sub + gps + dms(lat) + dms(lon)
+
+class Origin(unittest.TestCase):
+    def test_gps_and_date_in_a_photo(self):
+        for ns, ew, e, sy, sx in (("N", "E", "<", 1, 1), ("S", "W", ">", -1, -1)):
+            lat, lon, taken = origin.of_photo(b"\xff\xd8junk" + exif(33.8568, 151.2153, ns, ew, e) + b"rest")
+            self.assertAlmostEqual(lat, sy * 33.8568, 5); self.assertAlmostEqual(lon, sx * 151.2153, 5); self.assertEqual(datetime.fromtimestamp(taken), datetime(2024, 5, 17, 9, 30))
+        self.assertEqual(origin.of_photo(exif(0, 0))[:2], (None, None))
+        for bad in (b"", b"no info", exif(1, 2)[:60], b"Exif\0\0II*\0\xff\xff\xff\xff"): self.assertEqual(origin.of_photo(bad)[:2], (None, None))
+    def test_gps_in_a_video(self):
+        box = lambda kind, body: struct.pack(">I4s", len(body) + 8, kind) + body
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "v.mov"
+            for tag in (b"\xa9xyz\0\x12\x15\xc7+27.9881+086.9250/", b"com.apple.quicktime.location.ISO6709 +27.9881+086.9250+8848.000/ 2024-05-17T09:30:00+0545"):
+                f.write_bytes(box(b"ftyp", b"qt  ") + box(b"mdat", b"+11.1111+022.2222" * 9) + box(b"moov", tag)); self.assertEqual(origin.of_video(f)[:2], (27.9881, 86.925))
+            self.assertEqual(origin.of_video(f)[2], 1715917500); f.write_bytes(box(b"mdat", b"x")); self.assertEqual(origin.of_video(f), (None, None, None))
+    def test_place_names(self):
+        for lat, lon, want in ((48.8584, 2.2945, "Paris"), (28.6129, 77.2295, "Delhi"), (-33.8568, 151.2153, "Sydney"), (12.9716, 77.5946, "Bengaluru"), (40.6892, -74.0445, "New York|Jersey City"), (35.6586, 139.7454, "Tokyo")):
+            self.assertRegex(origin.place(lat, lon), want)
+        self.assertIn("km from", origin.place(0, -30))
 
 class Privacy(unittest.TestCase):
     def test_only_our_own_page_is_answered(self):

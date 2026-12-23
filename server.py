@@ -6,7 +6,7 @@
 
 Everything runs on this computer. The web page is only reachable from this computer.
 """
-import argparse, json, os, re, secrets, socket, sqlite3, subprocess, sys, threading, time, urllib.request
+import argparse, json, os, re, secrets, socket, sqlite3, struct, subprocess, sys, tempfile, threading, time, urllib.request
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,6 +15,8 @@ from urllib.parse import parse_qs, urlparse
 
 import cv2
 import numpy as np
+
+import origin
 
 HERE = Path(__file__).resolve().parent
 MODEL = "Qwen3VL-2B-Instruct-Q4_K_M.gguf"
@@ -35,9 +37,14 @@ class Store:
           create table if not exists memory(id integer primary key autoincrement, ts real, camera text,
             kind text, summary text, items text, gone text, picture text, closeup text, video text, at real);
           create index if not exists memory_ts on memory(ts);
-          create virtual table if not exists words using fts5(summary, items, tokenize='porter');""")
+          create virtual table if not exists words using fts5(summary, items, tokenize='porter');
+          create table if not exists story(video text primary key, text text);""")
+        have = {r[1] for r in self.db.execute("pragma table_info(memory)")}
+        for name, kind in (("lat", "real"), ("lon", "real"), ("place", "text"), ("dated", "integer")):   # added later
+            if name not in have: self.db.execute(f"alter table memory add column {name} {kind}")
+        self.db.commit()
 
-    def add(self, ts, camera, kind, summary, items, picture, closeup=None, video=None, at=None, gone=()):
+    def add(self, ts, camera, kind, summary, items, picture, closeup=None, video=None, at=None, gone=(), taken_at=None):
         stem = datetime.fromtimestamp(ts).strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
         names = [None, None]
         for i, img in enumerate((picture, closeup)):
@@ -45,10 +52,11 @@ class Store:
                 names[i] = f"{stem}{'-close' if i else ''}.jpg"
                 cv2.imwrite(str(self.dir / "pictures" / names[i]), img, [cv2.IMWRITE_JPEG_QUALITY, 82])
         with self.lock, self.db:
-            cur = self.db.execute("insert into memory(ts,camera,kind,summary,items,gone,picture,closeup,video,at) "
-                                  "values(?,?,?,?,?,?,?,?,?,?)",
-                                  (ts, camera, kind, summary, ", ".join(items), ", ".join(gone), *names, video, at))
-            self.db.execute("insert into words(rowid,summary,items) values(?,?,?)", (cur.lastrowid, summary, ", ".join([*items, *gone])))
+            cur = self.db.execute("insert into memory(ts,camera,kind,summary,items,gone,picture,closeup,video,at,lat,lon,place,dated) "
+                                  "values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                  (ts, camera, kind, summary, ", ".join(items), ", ".join(gone), *names, video, at,
+                                   *[(taken_at or {}).get(k) for k in ("lat", "lon", "place", "dated")]))
+            self.db.execute("insert into words(rowid,summary,items) values(?,?,?)", (cur.lastrowid, summary, ", ".join([*items, *gone, (taken_at or {}).get("place") or ""])))
             return cur.lastrowid
 
     def search(self, terms, start=None, end=None, limit=12):
@@ -67,6 +75,30 @@ class Store:
             return self.db.execute("select * from memory where ts between ? and ? order by ts desc limit ?",
                                    (start or 0, end or 9e12, limit)).fetchall()
 
+    def get(self, i):
+        with self.lock:
+            return self.db.execute("select * from memory where id=?", (i,)).fetchone()
+
+    def latest(self, kind):
+        """The photo or video that was added last."""
+        with self.lock:
+            return self.db.execute("select * from memory where kind=? order by id desc limit 1", (kind,)).fetchone()
+
+    def moments(self, video):
+        with self.lock:
+            return self.db.execute("select * from memory where video=? order by at", (video,)).fetchall()
+
+    def story(self, video, text=None):
+        with self.lock, self.db:
+            if text:
+                self.db.execute("insert or replace into story values(?,?)", (video, text))
+            row = self.db.execute("select text from story where video=?", (video,)).fetchone()
+            return row and row[0]
+
+    def count(self):
+        with self.lock:
+            return self.db.execute("select count(*) from memory").fetchone()[0]
+
     def delete(self, where="1=1", args=()):
         with self.lock, self.db:
             rows = self.db.execute(f"select id,picture,closeup from memory where {where}", args).fetchall()
@@ -81,6 +113,7 @@ class Store:
             for f in (self.dir / "videos").glob("*"):
                 if f.name not in used and rows and not f.name.startswith("."):
                     f.unlink()                       # no memory points at this video any more
+                    self.db.execute("delete from story where video=?", (f.name,))
             return len(rows)
 
 
@@ -95,12 +128,13 @@ class Watcher:
     MOVING = 0.004        # share of the picture that changes when someone is active
     MIN_AREA = 14         # smallest change to notice, in pixels of the 320x180 picture
     SETTLED = 3           # frames a changed area must stay still
-    ACTIVITY_GAP = 60     # seconds between pictures of ongoing activity
+    ACTIVITY_GAP = 4      # least seconds between pictures while someone is active
 
-    def __init__(self, name, emit):
-        self.name, self.emit = name, emit
+    def __init__(self, name, emit, waiting=lambda: 0):
+        self.name, self.emit, self.waiting = name, emit, waiting      # waiting(): moments not yet looked at
+        self.active, self.best = False, None                          # sharpest recent frame of the activity
         self.prev = self.ref = self.ref_full = self.age = None
-        self.moving, self.last_activity = 0, 0
+        self.moving, self.last_activity, self.latest = 0, 0, None
 
     def _small(self, frame):
         g = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (self.W, self.H), interpolation=cv2.INTER_AREA)
@@ -111,7 +145,7 @@ class Watcher:
         return (np.abs(d - np.median(d)) > self.PIXEL)   # ignore the whole room getting brighter or darker
 
     def feed(self, frame, ts):
-        small = self._small(frame)
+        small, self.latest = self._small(frame), (ts, frame)
         if self.ref is None or frame.shape != self.ref_full.shape:
             self.ref, self.ref_full, self.prev = small, frame.copy(), small
             self.age = np.zeros(small.shape, np.int32)
@@ -122,9 +156,18 @@ class Watcher:
         near = cv2.dilate(motion.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
         self.age = np.where(near, 0, self.age + 1)
         self.moving = self.moving + 1 if motion.mean() > self.MOVING else 0
-        if self.moving >= 2 and ts - self.last_activity >= self.ACTIVITY_GAP:
-            self.last_activity = ts
-            self.emit(dict(kind="activity", ts=ts, camera=self.name, after=frame))
+        if self.moving:
+            sharp = cv2.Laplacian(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()
+            if self.best is None or sharp > self.best[0]:
+                self.best = (sharp, ts, frame)
+            self.active = self.active or self.moving >= 2
+        waiting = self.waiting()
+        # while someone is active, look as often as this computer can keep up with
+        if self.active and not waiting and ts - self.last_activity >= self.ACTIVITY_GAP:
+            self.emit(dict(kind="activity", ts=self.best[1], camera=self.name, after=self.best[2]))
+            self.last_activity, self.best, self.active = ts, None, False
+        if waiting > 3:
+            return                                           # changes stay pending until there is time for them
 
         changed = self._changed(small, self.ref)
         joined = cv2.dilate(changed.astype(np.uint8), np.ones((9, 9), np.uint8))
@@ -189,10 +232,39 @@ def video_moments(path, every=3.0):
         cap.release()
 
 
+def frame_at(path, t):
+    """The picture at one exact moment of a video."""
+    cap = cv2.VideoCapture(str(path))
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30
+        last = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) - 1)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, min(int(t * fps), last) if last else int(t * fps))
+        ok, img = cap.read()
+        return img if ok else None
+    finally:
+        cap.release()
+
+
+def read_photo(data, folder):
+    """JPEG, PNG and WebP directly; iPhone photos (HEIC) through a tool that every Mac has."""
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if data else None
+    if img is None and data[4:8] == b"ftyp" and Path("/usr/bin/sips").exists():
+        with tempfile.TemporaryDirectory(dir=str(folder)) as d:
+            a, b = Path(d) / "in.heic", Path(d) / "out.jpg"
+            a.write_bytes(data)
+            subprocess.run(["/usr/bin/sips", "-s", "format", "jpeg", str(a), "--out", str(b)], capture_output=True, timeout=60)
+            img = cv2.imread(str(b)) if b.exists() else None
+    return None if img is None else fit(img, 1920)
+
+
 # ---------------------------------------------------------------- the AI models
 def fit(img, side):
     k = side / max(img.shape[:2])
     return cv2.resize(img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA) if k < 1 else img
+
+
+class EngineError(Exception):
+    pass
 
 
 class Brain:
@@ -201,20 +273,25 @@ class Brain:
         "summary": {"type": "string", "maxLength": 300},
         "items": {"type": "array", "maxItems": 14, "items": {"type": "string", "maxLength": 50}}}}
 
-    def __init__(self, engine, models):
+    def __init__(self, engine, models, log=None):
+        self.engine, self.models, self.log = engine, models, log or HERE / "engine.log"
+        self.lock, self.proc = threading.Lock(), None
+        self.start()
+
+    def start(self):
         self.key = secrets.token_hex(16)
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]
-        log = open(HERE / "engine.log", "w")
+        log = open(self.log, "a" if self.proc else "w")       # a restart keeps the reason for it
         env = dict(os.environ, LLAMA_API_KEY=self.key)
-        self.proc = subprocess.Popen([str(Path(engine) / "llama-server"), "-m", str(Path(models) / MODEL),
-            "--mmproj", str(Path(models) / MMPROJ), "--host", "127.0.0.1", "--port", str(self.port),
-            "-c", "6144", "-np", "1", "-ngl", "99"], stdout=log, stderr=log, env=env)
-        self.lock = threading.Lock()
+        self.proc = subprocess.Popen([str(Path(self.engine) / "llama-server"), "-m", str(Path(self.models) / MODEL),
+            "--mmproj", str(Path(self.models) / MMPROJ), "--host", "127.0.0.1", "--port", str(self.port),
+            "-c", "4096", "-np", "1", "-ngl", "99", "-b", "1024", "-ub", "512",
+            "--cache-ram", "0"], stdout=log, stderr=log, env=env)
 
     def ready(self):
         if self.proc.poll() is not None:
-            raise RuntimeError("The AI engine stopped. See engine.log.")
+            return False
         try:
             return urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=2).status == 200
         except OSError:
@@ -230,11 +307,30 @@ class Brain:
         body = {"messages": [{"role": "user", "content": content}], "temperature": 0, "repeat_penalty": 1.05, "max_tokens": tokens}
         if schema:
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "r", "strict": True, "schema": schema}}
+        with self.lock:
+            try:
+                text = self._send(body)
+            except OSError as e:                         # usually out of memory; the engine doesn't recover by itself
+                print(f"The AI engine failed ({e}). Restarting it.", file=sys.stderr, flush=True)
+                self.restart()
+                try:
+                    text = self._send(body)
+                except OSError:
+                    raise EngineError("The AI engine keeps failing, probably because this Mac is short of memory. "
+                                      "Close other apps, or a second copy of Last Seen, and try again.") from None
+        return json.loads(text) if schema else text.strip()
+
+    def _send(self, body):
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/chat/completions", json.dumps(body).encode(),
                                      {"Content-Type": "application/json", "Authorization": "Bearer " + self.key})
-        with self.lock:
-            text = json.load(urllib.request.urlopen(req, timeout=180))["choices"][0]["message"]["content"]
-        return json.loads(text) if schema else text.strip()
+        return json.load(urllib.request.urlopen(req, timeout=180))["choices"][0]["message"]["content"]
+
+    def restart(self):
+        self.stop()
+        self.start()
+        for _ in range(120):
+            if self.ready() or self.proc.poll() is not None: return
+            time.sleep(0.5)
 
     @staticmethod
     def tidy(d):
@@ -250,9 +346,36 @@ class Brain:
                         {"type": "object", "required": ["yes"], "properties": {"yes": {"type": "boolean"}}}, 12)["yes"]
 
     def describe(self, img):
-        return self.tidy(self.ask("Describe this picture for a memory diary. summary: one or two short sentences saying what is "
-                        "where, and what any person is doing. items: every object you can see, including small ones such as "
+        d = self.tidy(self.ask("Describe this picture for a memory diary. summary: one or two short sentences saying what is "
+                        "where. If there is a person, say what they are doing and name anything they hold or show. items: every "
+                        "object you can see, first anything held in a hand, then others, including small ones such as "
                         "keys, phones, glasses, wallets and cups. Only name things you clearly see.", [fit(img, 960)], self.LOOK))
+        said = re.split(r"(?<=[.!?])\s+", d["summary"])     # "No person is visible" would later be found as a sighting
+        d["summary"] = " ".join([x for x in said if not re.search(r"(?i)\b(no|not|isn't|aren't)\b.*\b(visible|seen|present)\b", x)] or said)
+        return d
+
+    def look(self, img, question):
+        """Looks at one picture again to answer a question, or to describe it when there is no question."""
+        prompt = ("Describe this picture in two or three short, simple English sentences: the place, what people are doing, and the "
+                  "main things. Only say what you clearly see." if not question else
+                  f"Question about this picture: {plainly(question)}\nAnswer in English with one or two short, complete sentences. Only say what "
+                  "you clearly see. If the thing asked about isn't there, say that you don't see it here.")
+        text = re.sub(r"\bi\b", "I", self.ask(prompt, [fit(img, 960)], tokens=160))
+        text = self.tidy(dict(summary=text, items=[]))["summary"]
+        return text[:1].upper() + text[1:]
+
+    def tell(self, frames):
+        """What happens in a video, from pictures in order."""
+        parts = [frames[i:i + 10] for i in range(0, len(frames), 10)]
+        told = [self.tidy(dict(items=[], summary=self.ask(
+            "These pictures are from one video, in order. Tell what happens in the video, from start to end, in two to four short "
+            "sentences. Say what people do and what changes. Only say what you clearly see.", [fit(f, 512) for f in part],
+            tokens=220)))["summary"] for part in parts]
+        if len(told) == 1:
+            return told[0]
+        return self.tidy(dict(items=[], summary=self.ask(
+            "These notes describe the parts of one video, in order:\n" + "\n".join(f"{i + 1}. {t}" for i, t in enumerate(told)) +
+            "\n\nTell what happens in the whole video in three to five short sentences. Use only these notes.", tokens=260)))["summary"]
 
     def look_closely(self, crop):
         if max(crop.shape[:2]) < 448:                    # small things are recognised better when enlarged
@@ -270,6 +393,8 @@ class Brain:
 
     def stop(self):
         self.proc.terminate()
+        try: self.proc.wait(10)
+        except subprocess.TimeoutExpired: self.proc.kill()
 
 
 class Ears:
@@ -279,10 +404,15 @@ class Ears:
 
     def _run(self, pcm):
         with self.lock:
-            if self.model is None:
-                from pywhispercpp.model import Model
-                self.model = Model(self.path, print_progress=False, print_realtime=False, redirect_whispercpp_logs_to=None)
-            return " ".join(s.text for s in self.model.transcribe(pcm, language="auto", translate=True))
+            errors, quiet = os.dup(2), os.open(os.devnull, os.O_WRONLY)
+            os.dup2(quiet, 2); os.close(quiet)           # this library is noisy, and doesn't bring error messages back by itself
+            try:
+                if self.model is None:
+                    from pywhispercpp.model import Model
+                    self.model = Model(self.path, print_progress=False, print_realtime=False, redirect_whispercpp_logs_to=None)
+                return " ".join(s.text for s in self.model.transcribe(pcm, language="auto", translate=True))
+            finally:
+                os.dup2(errors, 2); os.close(errors)
 
     def warm_up(self):
         """The first run is slow, so do it before anyone speaks."""
@@ -306,6 +436,9 @@ background ground room corner light lighting shadow window curtain curtains text
 STOP = set("""a an the of on in at is are was were my your his her our i we you it to and or do did does have has had where what when
 who which how last see saw seen time today yesterday please hey hi hello ok app put keep kept leave left place placed find show me
 there any anyone someone this that with for from been be can could tell about he she they them their picture video""".split())
+
+
+VAGUE = set("object item thing something anything person people man woman video picture camera".split())
 
 
 def nouns(item):
@@ -341,6 +474,36 @@ def mentions(text, name):
     return bool(last) and re.search(rf"\b(?:[a-z]{{4,}})?{last}(?:s|es)?\b", (text or "").lower()) is not None
 
 
+TELL = (r"\b(describe|summar\w+|explain|tell me about|happen\w*(?! to\b)|going on|what('s| is| was) (in|on)|"
+        r"what (do|can|did) (you|i) see)\b|\babout\W*$")
+CLIP, PHOTO = r"\b(videos?|recordings?|clips?|film|footage)\b", r"\b(photos?|pictures?|images?|snapshots?)\b"
+NOW = r"\bwhat (do|can) you see( right)?( now)?\W*$|\bwhat('s| is) (happening|going on)( around\w*| here| there)?( me| us)?( right)?( now)?\W*$"
+
+
+FILE = r"(photos?|pictures?|images?|snapshots?|videos?|recordings?|clips?|film|footage)"
+WHERE = (rf"\b(latitude|longitude|gps|coordinates?|geo ?location|location)\b|\bwhere\b.*\b{FILE}\b.*\b(from|taken|shot|recorded|filmed|captured|clicked|made)\b|"
+         rf"\b(which|what) (place|city|town|country|state|area)\b.*\b({FILE}|this|taken|shot|recorded|filmed)\b")
+WHERE_THIS = rf"\bwhere (is|was|are|were) (this|it|that|these)( {FILE})?( from| taken| shot| recorded| filmed| place)?\W*$|\b(which|what) (place|city|town|country|state|area) is (this|it)\b"
+WHEN = r"\bwhen\b.*\b(taken|shot|recorded|filmed|captured|clicked)\b|\bwhat (date|day|time)\b.*\b(taken|shot|recorded|filmed|captured|clicked)\b"
+
+
+def plainly(question):
+    """'Hey, where did I put my glasses?' -> 'Where are the glasses?': the small model finds more with simple words."""
+    q = re.sub(r"(?i)^\W*(hey|hi|hello|ok|please)\b[\s,.!]*", "", question).strip()
+    m = re.match(r"(?i)where (?:did|have|had) (?:i|we|you) (?:put|puts|leave|left|keep|kept|place|placed|drop|dropped|see|seen) (?:my|our|the) ([\w ]+?)\W*$", q)
+    return f"Where {'are' if m[1].endswith('s') else 'is'} the {m[1]}?" if m else re.sub(r"(?i)\b(my|our)\b", "the", q)
+
+
+def asked_time(text):
+    """(seconds, sure): a moment in a video such as '14 seconds' or '1:05'. Not sure: 15:35 may also be a time of day."""
+    t = text.lower()
+    m = re.search(r"\b(?:(\d+) ?(?:minutes?|mins?|m)\b(?: and)? ?)?(\d+) ?(?:seconds?|secs?|s)\b|\b(\d+)(?:st|nd|rd|th) second\b", t)
+    if m and not re.search(r"\b(last|past|for) \d|\bago\b", t):
+        return int(m[1] or 0) * 60 + int(m[2] or m[3]), True
+    m = re.search(r"\b(\d{1,3}):(\d\d)\b(?! ?[ap]\.?m)", t)
+    return (int(m[1]) * 60 + int(m[2]), bool(re.search(CLIP, t))) if m else (None, False)
+
+
 class App:
     ANSWER = {"type": "object", "required": ["found", "id", "answer"], "properties": {
         "found": {"type": "boolean"}, "id": {"type": "integer"}, "answer": {"type": "string", "maxLength": 300}}}
@@ -358,13 +521,8 @@ class App:
     # ---- seeing
     def frame(self, camera, img, ts=None):
         with self.lock:
-            w = self.watchers.setdefault(camera, Watcher(camera, self._moment))
+            w = self.watchers.setdefault(camera, Watcher(camera, self.jobs.put, lambda: self.jobs.unfinished_tasks))
             w.feed(img, ts or time.time())
-
-    def _moment(self, m):
-        if m["kind"] == "activity" and self.jobs.qsize() > 20:
-            return                                       # falling behind: keep the changes, skip the extras
-        self.jobs.put(m)
 
     def _worker(self):
         while True:
@@ -373,8 +531,12 @@ class App:
                 while not self.brain.ready():
                     time.sleep(1)
                 self.busy = m["kind"]
-                self._import(m) if m["kind"] == "import" else self._remember(m)
+                if m["kind"] == "import": self._import(m)
+                elif m["kind"] == "photo": self._photo(m)
+                else: self._remember(m)
             except Exception as e:
+                if m["kind"] in ("import", "photo"):
+                    self.imports[m["name"]]["error"] = str(e)
                 print("could not process a picture:", e, file=sys.stderr)
             finally:
                 self.busy = None
@@ -383,8 +545,7 @@ class App:
     def _remember(self, m):
         if m["kind"] != "change":
             d = self.brain.describe(m["after"])
-            self.store.add(m["ts"], m["camera"], m["kind"], d["summary"], d["items"], m["after"])
-            return
+            return self.store.add(m["ts"], m["camera"], m["kind"], d["summary"], d["items"], m["after"], taken_at=m.get("taken_at"))
         for x, y, w, h in m["boxes"]:
             cut = lambda img: img[y:y + h, x:x + w]
             old, new = self.brain.look_closely(cut(m["before"])), self.brain.look_closely(cut(m["after"]))
@@ -401,28 +562,140 @@ class App:
         job = self.imports[m["name"]]
         for at, img in video_moments(m["path"]):
             d = self.brain.describe(img)
-            self.store.add(m["ts"] + at, m["title"], "video", d["summary"], d["items"], img, video=m["name"], at=at)
+            self.store.add(m["ts"] + at, m["title"], "video", d["summary"], d["items"], img, video=m["name"], at=at, taken_at=m["taken_at"])
             job["moments"] += 1; job["at"] = at
+        job["story"] = self.story_of(m["name"])
+        job["memory"] = next((r["id"] for r in self.store.moments(m["name"])), None)
         job["done"] = True
 
+    def _photo(self, m):
+        job = self.imports[m["name"]]
+        job["memory"] = self._remember(m)
+        job.update(story=self.store.get(job["memory"])["summary"], done=True)
+
+    @staticmethod
+    def origin(found, given):
+        """Where and when a file was made. 'given' is the file's own date, which copying may have changed."""
+        lat, lon, taken = found
+        return taken or given, dict(lat=lat, lon=lon, place=origin.place(lat, lon) if lat is not None else None, dated=int(taken is not None))
+
+    def add_photo(self, img, title, taken, found=(None, None, None)):
+        taken, info = self.origin(found, taken)
+        name = secrets.token_hex(6)
+        self.imports[name] = dict(title=title, moments=0, at=0, length=1, done=False)
+        self.jobs.put(dict(kind="photo", name=name, camera=title, after=img, ts=taken, taken_at=info))
+
+    def story_of(self, video):
+        """The description of a whole video: made once, then kept."""
+        text = self.store.story(video)
+        if not text:
+            rows = self.store.moments(video)
+            if len(rows) > 40:                           # long videos: 40 pictures spread over the whole length
+                rows = [rows[round(i * (len(rows) - 1) / 39)] for i in range(40)]
+            frames = [cv2.imread(str(self.store.dir / "pictures" / r["picture"])) for r in rows]
+            frames = [f for f in frames if f is not None]
+            text = self.store.story(video, self.brain.tell(frames)) if frames else "I couldn't see anything in this video."
+        return text
+
     def add_video(self, name, title, taken):
-        self.imports[name] = dict(title=title, moments=0, at=0, done=False)
-        self.jobs.put(dict(kind="import", name=name, title=title, path=self.store.dir / "videos" / name, ts=taken))
+        cap = cv2.VideoCapture(str(self.store.dir / "videos" / name))
+        length = cap.get(cv2.CAP_PROP_FRAME_COUNT) / (cap.get(cv2.CAP_PROP_FPS) or 30); cap.release()
+        self.imports[name] = dict(title=title, moments=0, at=0, length=length, done=False)
+        try: found = origin.of_video(self.store.dir / "videos" / name)
+        except (OSError, ValueError, struct.error): found = (None, None, None)
+        taken, info = self.origin(found, taken)
+        self.jobs.put(dict(kind="import", name=name, title=title, path=self.store.dir / "videos" / name, ts=taken, taken_at=info))
 
     def _cleaner(self):
         while True:                                      # imported videos stay until you delete them
             if self.keep_days:
-                self.store.delete("ts < ? and kind != 'video'", (time.time() - self.keep_days * 86400,))
+                self.store.delete("ts < ? and kind not in ('video','photo')", (time.time() - self.keep_days * 86400,))
             time.sleep(3600)
 
     # ---- answering
-    def ask(self, question):
+    TIME = re.compile(r"(?i)[, ]*\b(at|around|about|after)? ?(\d+ ?min\w*( and)? ?)?(\d+ ?(seconds?|secs?)|\d+:\d\d)\b( (in|into|of)( the)? (video|recording|clip))?")
+
+    def look_again(self, question, text, about, at):
+        """Questions about one photo, one moment or one whole video. None: it is a question for the whole memory."""
+        t, now = text.lower(), time.time()
+        tell, clip, photo = (bool(re.search(p, t)) for p in (TELL, CLIP, PHOTO))
+        r = self.store.get(about) if about else None
+        place, when = re.search(WHERE, t) or r and re.search(WHERE_THIS, t), re.search(WHEN, t)
+        if place or when:
+            f = r or (self.store.latest("video") if clip else self.store.latest("photo") if photo else
+                      max(filter(None, map(self.store.latest, ("photo", "video"))), key=lambda x: x["id"], default=None))
+            if f: return self.where_from(question, f) if place else self.when_from(question, f)
+            if clip or photo: return dict(question=question, answer="Add a photo or video first, then I can check.", found=False, memory=None)
+        second, sure = asked_time(t)
+        if r is None:                                    # nothing is open on the screen: find out what is meant
+            if period(t) != (None, None):
+                return None
+            if re.search(NOW, t):
+                live = max((w.latest for w in list(self.watchers.values()) if w.latest), key=lambda x: x[0], default=None)
+                if live and now - live[0] < 15:
+                    return dict(question=question, answer=self.brain.look(live[1], None), found=True, memory=None)
+                return None
+            if second is not None:
+                r = self.store.latest("video")
+                rows = self.store.moments(r["video"]) if r else []
+                if not rows or (not sure and second > rows[-1]["at"] + 5):
+                    return None
+            elif tell and (clip or photo):
+                r = self.store.latest("video" if clip else "photo")
+                if r is None and photo and self.store.count():
+                    return None                          # they mean a picture from the camera
+                if r is None:
+                    return dict(question=question, answer=f"I don't have a {'video' if clip else 'photo'} yet. Add one first.",
+                                found=False, memory=None)
+            else:
+                return None
+        if r["video"] and second is None and tell and clip:
+            first = self.store.moments(r["video"])[0]
+            return dict(question=question, answer=self.story_of(r["video"]), found=True, memory=self.card(first), whole=True)
+        img = None
+        if r["video"]:
+            at = second if second is not None else r["at"] if at is None else at
+            rows = self.store.moments(r["video"])
+            r = min(rows, key=lambda x: abs(x["at"] - at))
+            img = frame_at(self.store.dir / "videos" / r["video"], at)
+        if img is None:
+            img, at = cv2.imread(str(self.store.dir / "pictures" / r["picture"])), r["at"]
+        if img is None:
+            return dict(question=question, answer="I can't open that picture any more.", found=False, memory=None)
+        # "What happens at 14 seconds?" is simply: describe this picture
+        return dict(question=question, answer=self.brain.look(img, None if tell else self.TIME.sub("", question)), found=True,
+                    memory=self.card(r, at), still=True)
+
+    def where_from(self, question, r):
+        """Only the position saved in the file: a guess from the picture could be badly wrong."""
+        kind = "video" if r["video"] else "photo" if r["kind"] == "photo" else "camera picture"
+        if r["lat"] is None:
+            why = " The camera here doesn't record one." if kind == "camera picture" else " Apps such as WhatsApp remove it, so try the original file."
+            text = f"This {kind} has no GPS location saved in it, so I can't tell where it was taken.{why}"
+        else:
+            near = r["place"] if r["place"].startswith("about") else "in or near " + r["place"]
+            text = f"This {kind} was taken {near}. GPS: {origin.numbers(r['lat'], r['lon'])}."
+        return dict(question=question, answer=text, found=r["lat"] is not None, memory=self.card(r), still=True)
+
+    def when_from(self, question, r):
+        kind, day = "video" if r["video"] else "photo" if r["kind"] == "photo" else "picture", datetime.fromtimestamp(r["ts"] - (r["at"] or 0))
+        date = f"{day:%A} {day.day} {day:%B %Y} at {day:%H:%M}"
+        text = (f"This {kind} was taken on {date}." if r["dated"] or kind == "picture" else
+                f"This {kind} has no date saved inside it. The file itself is dated {date}, which may only be when it was copied.")
+        return dict(question=question, answer=text, found=True, memory=self.card(r), still=True)
+
+    def ask(self, question, about=None, at=None):
         question = question.strip()[:300]
+        a = self.look_again(question, question, about, at)
+        if a: return a
         q = self.brain.ask(f'Question to a camera memory: "{question}"\nenglish: the question in English. asks_where_a_thing_is: '
                            "true if someone is looking for an object. thing: the main object or person asked about, as one or two "
                            "English words, or empty. other_names: other common names for exactly that thing.", schema=self.TERMS, tokens=140)
+        if not question.isascii():                       # asked in another language: try again in English
+            a = self.look_again(question, q["english"], about, at)
+            if a: return a
         start, end = period(question + " " + q["english"])
-        if q["asks_where_a_thing_is"] and nouns(q["thing"]) - STOP:
+        if q["asks_where_a_thing_is"] and nouns(q["thing"]) - STOP - VAGUE and not re.match(r"\W*(what|who|when|how|why)\b", q["english"].lower()):
             return self.find(question, q, start, end)
         plain = [w for w in re.findall(r"[a-z]+", q["english"].lower()) if w not in STOP and w not in ("happen", "happened", "happening")]
         rows = self.store.search(plain, start, end) if plain else []
@@ -431,13 +704,13 @@ class App:
         if not rows and (not plain or start):
             rows = self.store.recent(10, start, end)
         if not rows:
-            return dict(question=question, answer="I haven't seen that yet.", found=False, memory=None)
+            return dict(question=question, answer=self.nothing("that"), found=False, memory=None)
         rows = rows[:10]
         lines = "\n".join(f"id {r['id']} | {self.when(r)} | {r['camera']} | {self.story(r)}" for r in rows)
         a = self.brain.ask(
             f"It is {datetime.now():%A %d %B %Y, %H:%M}. These are memories from cameras, newest first:\n{lines}\n\n"
             f"Question: {question}\nAnswer in English, in one or two short sentences, using only these memories. "
-            "id: the memory that best shows the answer. found: false if the memories don't answer it; never guess.",
+            "If several different things fit, name them all. id: the memory that best shows the answer. found: false if the memories don't answer it; never guess.",
             schema=self.ANSWER, tokens=200)
         hit = next((r for r in rows if r["id"] == a["id"]), None)
         text = self.brain.tidy(dict(summary=a["answer"], items=[]))["summary"]
@@ -445,9 +718,14 @@ class App:
         return dict(question=question, answer=text if ok else "I'm not sure. I couldn't find that in what I've seen.", found=ok,
                     memory=self.card(hit) if ok else None)
 
+    def nothing(self, what):
+        n = self.store.count()
+        return (f"I haven't seen {what} yet. " + ("I have no memories so far. Start the camera or add a video." if not n else
+                f"I have looked at {n} moment{'s' * (n != 1)} so far.") + (" I'm still looking at more." if self.jobs.unfinished_tasks else ""))
+
     def find(self, question, q, start, end):
         """'Where is my ...': decided by rules, not by the model, so it can't mix up two memories."""
-        rows, seen, taken = self.store.recent(5000, start, end), None, None
+        rows, seen, taken = self.store.recent(200000, start, end), None, None
         for names in ([q["thing"]], q["other_names"]):
             for r in rows:                               # newest first
                 if any(mentions(r["gone"], n) for n in names):
@@ -457,7 +735,7 @@ class App:
             if seen or taken: break
         thing = q["thing"].lower()
         if not (seen or taken):
-            answer = f"I haven't seen the {thing} yet."
+            answer = self.nothing(f"the {thing}")
         elif taken:
             answer = f"Something changed {self.when(taken)}: the {thing} disappeared from view, with no sighting since. Before that: {self.place(taken, q)}"
         else:
@@ -478,24 +756,32 @@ class App:
 
     @staticmethod
     def story(r):
-        return (f"Taken away: {r['gone']}. Before that: " if r["gone"] else "") + r["summary"]
+        return (f"Taken away: {r['gone']}. Before that: " if r["gone"] else "") + r["summary"] + (f" Taken in {r['place']}." if r["place"] else "")
 
     @staticmethod
     def when(r):
         t = datetime.fromtimestamp(r["ts"])
+        if r["kind"] == "photo":
+            return f"in the photo {r['camera']}"
         if r["video"]:
             return f"{int(r['at'] // 60)}:{int(r['at'] % 60):02d} into the video"
         days = (datetime.now().date() - t.date()).days
         return ("today" if days == 0 else "yesterday" if days == 1 else f"{t:%A %d %B}") + f" at {t:%H:%M}"
 
-    def card(self, r):
-        return dict(id=r["id"], when=self.when(r), camera=r["camera"], kind=r["kind"], summary=self.story(r), items=r["items"],
+    def card(self, r, at=None):
+        if at is not None: r = dict(r, at=at)            # a moment between two saved ones
+        t = datetime.fromtimestamp(r["ts"])
+        day = r["camera"] if r["video"] else "Photos" if r["kind"] == "photo" else self.when(r).split(" at ")[0].capitalize()
+        return dict(id=r["id"], when=self.when(r), day=day, time=self.when(r).split(" into")[0] if r["video"] else f"{t:%H:%M}", camera=r["camera"], kind=r["kind"], summary=self.story(r), items=r["items"],
                     picture="/pictures/" + r["picture"], closeup=r["closeup"] and "/pictures/" + r["closeup"],
-                    video=r["video"] and f"/videos/{r['video']}", at=r["at"])
+                    video=r["video"] and f"/videos/{r['video']}", at=r["at"],
+                    lat=r["lat"], lon=r["lon"], place=r["place"], gps=origin.numbers(r["lat"], r["lon"]) if r["lat"] is not None else None)
 
     def status(self):
-        return dict(ready=self.brain.ready(), waiting=self.jobs.qsize() + bool(self.busy), keep_days=self.keep_days,
-                    cameras=list(self.watchers), imports=list(self.imports.values()),
+        for name, i in list(self.imports.items()):       # forget news about something that was deleted
+            if i["done"] and not self.store.get(i["memory"]): self.imports.pop(name, None)
+        return dict(ready=self.brain.ready(), waiting=self.jobs.unfinished_tasks, keep_days=self.keep_days,
+                    cameras=list(self.watchers), imports=[dict(i, memory=self.card(self.store.get(i["memory"])) if i["done"] else None) for i in self.imports.values()],
                     memories=[self.card(r) for r in self.store.recent(24)])
 
 
@@ -577,7 +863,14 @@ class Web(BaseHTTPRequestHandler):
                 self.app.frame(arg.get("camera", "Camera")[:40], img)
                 return self.reply(200, {})
             if url.path == "/api/ask":
-                return self.reply(200, self.app.ask(json.loads(body)["question"]))
+                q = json.loads(body)
+                return self.reply(200, self.app.ask(str(q["question"]), *self.focus(q)))
+            if url.path == "/api/photo":
+                img = read_photo(body, self.app.store.dir)
+                if img is None: return self.reply(400, {"error": "Please choose a JPEG, PNG, WebP or HEIC photo."})
+                self.app.add_photo(img, Path(arg.get("name", "photo")).name[:80], float(arg.get("taken", time.time() * 1000)) / 1000,
+                                   origin.of_photo(body))
+                return self.reply(200, {})
             if url.path == "/api/voice":
                 heard = self.app.ears.hear(body)
                 if arg.get("wake"):                      # hands-free: only react to "hey ..."
@@ -585,7 +878,7 @@ class Web(BaseHTTPRequestHandler):
                     if not m: return self.reply(200, dict(ignored=True))
                     heard = m[1]
                 if not heard: return self.reply(200, dict(question="", answer="Sorry, I didn't hear a question.", found=False, memory=None))
-                return self.reply(200, self.app.ask(heard))
+                return self.reply(200, self.app.ask(heard, *self.focus(arg)))
             if url.path == "/api/delete":
                 i = json.loads(body)
                 n = self.app.store.delete() if i.get("all") is True else self.app.store.delete("id=?", (int(i["id"]),))
@@ -593,8 +886,14 @@ class Web(BaseHTTPRequestHandler):
             self.reply(404, {"error": "not found"})
         except (ValueError, KeyError) as e:
             self.reply(400, {"error": str(e)})
-        except OSError as e:
-            self.reply(503, {"error": f"The AI engine isn't ready: {e}"})
+        except EngineError as e:
+            self.reply(503, {"error": str(e)})
+
+    @staticmethod
+    def focus(q):
+        """The memory, and the second of its video, that the person is looking at while asking."""
+        about, at = q.get("about"), q.get("at")
+        return int(about) if about else None, max(0.0, float(at)) if at not in (None, "") else None
 
     def video(self, length, arg):
         title = Path(arg.get("name", "video.mp4")).name[:80]
@@ -612,7 +911,9 @@ class Web(BaseHTTPRequestHandler):
         cap = cv2.VideoCapture(str(path)); ok = not length and cap.grab(); cap.release()
         if not ok:
             path.unlink()
+            print(f"could not read the video {title}", file=sys.stderr)
             return self.reply(400, {"error": "That video could not be read."})
+        print(f"video added: {title}", flush=True)
         self.app.add_video(name, title, float(arg.get("taken", time.time() * 1000)) / 1000)
         self.reply(200, dict(name=name))
 
@@ -626,14 +927,18 @@ def main():
     p.add_argument("--keep-days", type=float, default=7, help="delete camera memories after this many days (0 = never)")
     p.add_argument("--camera", action="append", default=[], metavar="NAME=RTSP_URL", help="a home camera; can be repeated")
     a = p.parse_args()
-    brain = Brain(a.engine, a.models)
+    try:                                                 # first, so that a second copy stops before loading the AI
+        web = ThreadingHTTPServer(("127.0.0.1", a.port), Web); web.daemon_threads = True
+    except OSError:
+        sys.exit(f"Last Seen is already running at http://localhost:{a.port}. Stop that one first with Ctrl+C in its window.")
+    store = Store(a.data)
+    brain = Brain(a.engine, a.models, store.dir / "engine.log")
     try:
-        app = App(Store(a.data), brain, Ears(a.models), a.keep_days)
+        app = App(store, brain, Ears(a.models), a.keep_days)
         for c in a.camera:
             name, _, url = c.partition("=")
             threading.Thread(target=watch_stream, args=(app, name, url), daemon=True).start()
         Web.app, Web.port = app, a.port
-        web = ThreadingHTTPServer(("127.0.0.1", a.port), Web); web.daemon_threads = True
         print(f"Last Seen is running. Open http://localhost:{a.port} in Chrome. Press Ctrl+C to stop.", flush=True)
         web.serve_forever()
     except KeyboardInterrupt:
