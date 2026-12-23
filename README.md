@@ -1,0 +1,74 @@
+# Last Seen
+
+A private camera memory you can ask questions, by typing or by voice.
+
+> **You:** "Hey, where did I put my glasses?"
+> **Last Seen:** "I last saw the glasses today at 15:01, on a textured surface…" *(and shows the picture)*
+
+It watches a camera or a recorded video, notices what changes, and keeps a picture and a short description of each
+moment. **Everything runs on your Mac.** No picture, video or sound is sent to the internet.
+
+![Last Seen answering a question about a test room](docs/screenshot.png)
+
+**Status: early test version.** It has been tested with a made-up room scene, not yet with weeks of real life.
+
+## Start
+
+You need a Mac with Apple silicon, Google Chrome, Python 3.9 to 3.13 and about 2.5 GB of disk space.
+macOS may ask to install Apple's command line tools the first time you use Python.
+
+    ./setup.sh      # once: downloads the AI models (1.7 GB) and tools
+    ./run.sh        # starts the app and opens http://localhost:8765
+
+- **Camera:** press *Start camera* and allow it. Keep that tab open.
+- **Recorded video:** choose a video from your phone. Answers play it from the right moment.
+- **Voice:** hold *Hold to talk*, or tick *Listen for "Hey…"* and say "Hey, where are my keys?"
+- **Home cameras:** `./run.sh --camera "Hall=rtsp://user:password@192.168.1.20/stream"` (not yet tested with a real camera)
+
+Other options: `--keep-days 7` (0 keeps memories until you delete them), `--data FOLDER`, `--port 8765`.
+
+## How it works
+
+    camera or video ─► notice a change ─► describe it ─► save picture + words
+                        OpenCV            Qwen3-VL        SQLite
+    voice ─► text ─► find the memory ─► answer + picture ─► spoken aloud
+             whisper.cpp   rules + Qwen3-VL                 the Mac's own voices
+
+"Where is…" questions are answered by fixed rules: the newest real sighting, plus any later moment when the thing
+disappeared. A small AI model mixed up memories when it was left to decide this by itself.
+
+| File | What it does |
+|---|---|
+| `server.py` | Notices changes, remembers, answers, and serves the local page |
+| `web/` | The page: camera, microphone, answers |
+| `setup.sh`, `run.sh` | Install and start |
+| `tests/` | `PYTHONPATH=libs python3 -m unittest discover tests` (no AI model needed) |
+
+## Privacy
+
+- The page answers only to this computer, and refuses requests from other websites and devices.
+- Sound is turned into text and thrown away. It is never saved.
+- Camera memories are deleted after 7 days. Imported videos stay until you delete them.
+- *Delete everything* removes all pictures, videos and descriptions.
+- Pictures are **not encrypted**. Anyone who can open the `data` folder can see them.
+- Tell the people around you, and get their agreement, before you leave a camera running. Recording rules differ by place.
+
+## Known limits
+
+- Very small or distant things may be missed or misnamed. Point the camera at a table or shelf, not a whole room.
+- It can't see inside pockets, bags or drawers. It tells you the last place it saw something.
+- It doesn't know whose keys they are, or who took them.
+- It sees recorded videos but doesn't listen to them yet.
+- Answers are in English. Spoken questions in other languages are translated first, with mixed results.
+- A busy scene is processed more slowly than it happens: each change takes about 10 seconds on an M1.
+- Don't rely on it for safety, medicine or security.
+
+## Next
+
+1. A week of real use, counting how often "where is…" is right. The goal is 8 out of 10.
+2. Use from a phone at home, with a secure connection and a pairing code.
+3. Understand speech in recorded videos.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). The downloaded parts have their own licences: [THIRD_PARTY.md](THIRD_PARTY.md).

@@ -1,0 +1,13 @@
+# private: pictures, videos and memories
+data/
+# downloaded by setup.sh
+engine/
+models/
+libs/
+*.part
+*.tgz
+# noise
+__pycache__/
+*.log
+.DS_Store
+._*
