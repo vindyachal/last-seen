@@ -47,14 +47,22 @@ Phone use is off until you press the button. A phone needs a 6-digit code once; 
 cancelled after 5 wrong tries. *Remove* disconnects a phone at once. It doesn't work away from home. Don't open port 8766
 on your router: this is made for a home network, not for the internet.
 
-## iPhone app (first test)
+## iPhone app
 
-`ios/` holds a small app that takes one photo and answers questions about it, with the AI running on the iPhone itself. No Mac or
-internet is needed after the first download (1.6 GB). It doesn't do videos, memories or voice yet.
+`ios/` holds an app that does the same on an iPhone, with the AI running on the phone itself. No Mac or internet is needed after the
+first download (1.6 GB).
+
+- Take or add photos and videos, or let it watch through the camera while the app is open.
+- Ask by typing or by voice, and hear the answer. Speech is turned into text on the phone.
+- "Where are my keys?", "What happens at 14 seconds?", "Describe the whole video", "Where was this photo taken?"
+- Everything it remembers is on the phone, sorted by day. Delete one memory or all of them.
+
+Not in the iPhone app: the hands-free "Hey", noticing that something was taken away, and watching while the phone is locked or another app is open (iPhones don't allow it).
+The microphone, the live camera and the speed on a real iPhone have not been measured yet.
 
 You need Xcode 27 and an iPhone with iOS 18 or later. Run `ios/setup.sh`, open `ios/LastSeen.xcodeproj`, choose your team under
 *Signing & Capabilities*, and press Run. With a free Apple ID the app works for 7 days, then has to be installed again.
-`ios/tests/run.sh PHOTO.jpg "a question"` runs the same AI code on the Mac.
+`ios/tests/run.sh` checks the app's rules on the Mac. Add `PHOTO.jpg "a question"` or `VIDEO.mp4` to try the AI too.
 
 ## How it works
 

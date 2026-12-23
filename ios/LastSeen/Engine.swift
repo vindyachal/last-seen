@@ -38,22 +38,28 @@ final class Engine {
 
     deinit { mtmd_free(vision); llama_free(context); llama_model_free(model) }
 
-    /// Looks at a picture and answers. `partial` receives the answer while it is being written.
-    func ask(_ prompt: String, about image: CGImage, limit: Int = 200, partial: (String) -> Void = { _ in }) throws -> Answer {
+    func ask(_ prompt: String, about image: CGImage, partial: (String) -> Void = { _ in }) throws -> Answer { try ask(prompt, images: [image], partial: partial) }
+
+    /// Looks at the pictures, if any, and answers. `partial` receives the answer while it is being written.
+    /// `grammar` limits the answer to an exact form, so that it can always be read back.
+    func ask(_ prompt: String, images: [CGImage], side: Int = 960, limit: Int = 200, grammar: String? = nil, partial: (String) -> Void = { _ in }) throws -> Answer {
         let start = Date()
-        let (pixels, width, height) = try Engine.rgb(image, longestSide: 960)
-        guard let bitmap = mtmd_bitmap_init(UInt32(width), UInt32(height), pixels) else { throw EngineError("That picture could not be read.") }
-        defer { mtmd_bitmap_free(bitmap) }
+        var pictures: [OpaquePointer?] = []
+        defer { pictures.forEach { mtmd_bitmap_free($0) } }
+        for i in images {
+            let (pixels, width, height) = try Engine.rgb(i, longestSide: side)
+            guard let bitmap = mtmd_bitmap_init(UInt32(width), UInt32(height), pixels) else { throw EngineError("That picture could not be read.") }
+            pictures.append(bitmap)
+        }
         guard let chunks = mtmd_input_chunks_init() else { throw EngineError("There isn't enough memory for this picture.") }
         defer { mtmd_input_chunks_free(chunks) }
 
         // a question must not be able to pose as the model's own control words
         let safe = prompt.replacingOccurrences(of: "<|", with: "< |").replacingOccurrences(of: "<__", with: "< __")
-        let text = "<|im_start|>user\n" + String(cString: mtmd_default_marker()) + safe + "<|im_end|>\n<|im_start|>assistant\n"
+        let text = "<|im_start|>user\n" + String(repeating: String(cString: mtmd_default_marker()), count: images.count) + safe + "<|im_end|>\n<|im_start|>assistant\n"
         let code = text.withCString { p -> Int32 in
             var input = mtmd_input_text(text: p, text_len: strlen(p), add_special: true, parse_special: true)
-            var pictures: [OpaquePointer?] = [bitmap]
-            return mtmd_tokenize(vision, chunks, &input, &pictures, 1)
+            return mtmd_tokenize(vision, chunks, &input, &pictures, pictures.count)
         }
         guard code == 0 else { throw EngineError("That picture could not be prepared.") }
 
@@ -64,6 +70,10 @@ final class Engine {
         }
         let sampler = llama_sampler_chain_init(llama_sampler_chain_default_params())
         defer { llama_sampler_free(sampler) }
+        if let grammar {
+            guard let g = llama_sampler_init_grammar(vocab, grammar, "root") else { throw EngineError("The answer form is not valid.") }
+            llama_sampler_chain_add(sampler, g)
+        }
         llama_sampler_chain_add(sampler, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, 1.05, 0, 0))
         llama_sampler_chain_add(sampler, llama_sampler_init_greedy())
 
@@ -80,7 +90,7 @@ final class Engine {
             if llama_decode(context, llama_batch_get_one(&token, 1)) != 0 { throw EngineError("The AI stopped halfway. Please try again.") }
         }
         let end = Date(), writing = end.timeIntervalSince(first)
-        return Answer(text: Engine.tidy(String(decoding: bytes, as: UTF8.self), cut: count >= limit), looking: first.timeIntervalSince(start),
+        return Answer(text: grammar != nil ? String(decoding: bytes, as: UTF8.self) : Engine.tidy(String(decoding: bytes, as: UTF8.self), cut: count >= limit), looking: first.timeIntervalSince(start),
                       total: end.timeIntervalSince(start), wordsPerSecond: writing > 0 ? Double(count) / writing : 0)
     }
 
@@ -107,6 +117,61 @@ final class Engine {
         var out = [UInt8](repeating: 0, count: w * h * 3)
         for i in 0..<(w * h) { out[i * 3] = rgba[i * 4]; out[i * 3 + 1] = rgba[i * 4 + 1]; out[i * 3 + 2] = rgba[i * 4 + 2] }
         return (out, w, h)
+    }
+}
+
+/// What the AI is asked to do beyond a single question.
+extension Engine {
+    struct Look { var summary: String, items: [String] }
+
+    /// A note for the memory: what is where, and a list of things. A plain form, because strict JSON confuses a small model.
+    func describe(_ image: CGImage) throws -> Look {
+        let form = #"""
+        root ::= "Summary: " [^\n]{1,320} "\nItems: " i (", " i){0,13}
+        i ::= [a-zA-Z] [a-zA-Z' -]{1,30}
+        """#
+        let a = try ask("""
+        Describe this picture for a memory diary.
+        Summary: one or two short sentences saying what is where. If there is a person, say what they are doing and name anything they hold or show.
+        Items: a list of the objects you can see, first anything held in a hand, then the others, including small ones like keys or a phone if they are there. Only name things you clearly see.
+        Answer in exactly two lines, one starting with "Summary:" and one starting with "Items:".
+        """, images: [image], limit: 260, grammar: form)
+        let lines = a.text.components(separatedBy: "\nItems: ")
+        let summary = String(lines[0].dropFirst("Summary: ".count)); guard !summary.isEmpty else { throw EngineError("The picture could not be described.") }
+        // "No person is visible" would later be found as a sighting of a person
+        let said = summary.replacingOccurrences(of: "([.!?])\\s+", with: "$1\n", options: .regularExpression).components(separatedBy: "\n")
+        let kept = said.filter { $0.range(of: "\\b(no|not|isn't|aren't)\\b.*\\b(visible|seen|present)\\b|\\b(no one|nobody|no (people|persons?))\\b", options: [.regularExpression, .caseInsensitive]) == nil }
+        var once = Set<String>()
+        let items = (lines.count > 1 ? lines[1] : "").components(separatedBy: ", ").map { $0.lowercased().trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && $0.count < 31 && !["none", "n/a"].contains($0) && once.insert($0).inserted }
+        return Look(summary: Engine.tidy((kept.isEmpty ? said : kept).joined(separator: " "), cut: summary.count >= 315), items: items)
+    }
+
+    /// What happens in a video, from pictures in order.
+    func tell(_ frames: [CGImage]) throws -> String {
+        let parts = stride(from: 0, to: frames.count, by: 10).map { Array(frames[$0..<min($0 + 10, frames.count)]) }
+        let told = try parts.map { try ask("These pictures are from one video, in order. Tell what happens in the video, from start to end, in two to four short sentences. Say what people do and what changes. Only say what you clearly see.", images: $0, side: 512, limit: 220).text }
+        if told.count < 2 { return told.first ?? "" }
+        let notes = told.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+        return try ask("These notes describe the parts of one video, in order:\n\(notes)\n\nTell what happens in the whole video in three to five short sentences. Use only these notes.", images: [], limit: 260).text
+    }
+
+    /// Answers from written memories. nil: they don't hold the answer.
+    func recall(_ question: String, notes: [String]) throws -> (Int, String)? {
+        let form = #"""
+        root ::= "Memory: " [0-9] [0-9]? "\nAnswer: " [^\n]{1,320}
+        """#
+        let lines = notes.enumerated().map { "Memory \($0.offset + 1): \($0.element)" }.joined(separator: "\n")
+        let a = try ask("""
+        These are memories from cameras, newest first:
+        \(lines)
+
+        Question: \(question)
+        Answer in English, in one or two short sentences, using only these memories. If several different things fit, name them all. Never guess.
+        Answer in exactly two lines: "Memory:" with the number of the memory that best shows the answer, or 0 if none of them answers the question, and "Answer:" with the answer.
+        """, images: [], limit: 160, grammar: form)
+        let two = a.text.components(separatedBy: "\nAnswer: ")
+        guard two.count == 2, let n = Int(two[0].dropFirst("Memory: ".count)), notes.indices.contains(n - 1) else { return nil }
+        return (n - 1, Engine.tidy(two[1], cut: two[1].count >= 315))
     }
 }
 
