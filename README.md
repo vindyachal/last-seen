@@ -5,17 +5,22 @@ Show it a video, a photo or your camera. Then ask questions, by typing or by voi
 > **You:** "Hey, where did I put my glasses?"
 > **Last Seen:** "I last saw the glasses today at 15:01, on a textured surface…" *(and shows the picture)*
 
-It looks at videos, photos or a live camera, and keeps a picture and a short description of each moment. **Everything runs on your Mac.** No picture, video or sound is sent to the internet.
+It looks at videos, photos or a live camera, and keeps a picture and a short description of each moment.
+**Everything runs on your own Mac or iPhone.** No picture, video or sound is sent to the internet.
 
 ![Last Seen answering a question about a made-up test photo](docs/screenshot.png)
 
-**Status: early test version.** It has been tested with a made-up room scene, not yet with weeks of real life.
+**Status: early test version.** It has been tested with made-up scenes and a few videos, not yet with weeks of real life.
 
-## Start
+## Start on a Mac
+
+For the iPhone app, see [below](#iphone-app).
 
 You need a Mac with Apple silicon, Google Chrome, Python 3.9 to 3.13 and about 2.5 GB of disk space.
 macOS may ask to install Apple's command line tools the first time you use Python.
 
+    git clone https://github.com/vindyachal/last-seen.git
+    cd last-seen
     ./setup.sh      # once: downloads the AI models (1.7 GB) and tools
     ./run.sh        # starts the app and opens http://localhost:8765
 
@@ -57,11 +62,19 @@ first download (1.6 GB).
 - "Where are my keys?", "What happens at 14 seconds?", "Describe the whole video", "Where was this photo taken?"
 - Everything it remembers is on the phone, sorted by day. Delete one memory or all of them.
 
-Not in the iPhone app: the hands-free "Hey", noticing that something was taken away, and watching while the phone is locked or another app is open (iPhones don't allow it).
-The microphone, the live camera and the speed on a real iPhone have not been measured yet.
+Not in the iPhone app: the hands-free "Hey", noticing that something was taken away, and watching while the phone is locked or
+another app is open (iPhones don't allow it). On a real iPhone, the microphone, the live camera and the speed are not tested yet.
 
-You need Xcode 27 and an iPhone with iOS 18 or later. Run `ios/setup.sh`, open `ios/LastSeen.xcodeproj`, choose your team under
-*Signing & Capabilities*, and press Run. With a free Apple ID the app works for 7 days, then has to be installed again.
+It isn't in the App Store, so you build it yourself. You need a Mac with Xcode 27, an iPhone with iOS 18 or later, a cable and an
+Apple ID.
+
+1. Run `ios/setup.sh`, then open `ios/LastSeen.xcodeproj`.
+2. Under *Signing & Capabilities*, choose your team and change the *Bundle Identifier* to one of your own, such as
+   `com.yourname.lastseen`. Apple allows each identifier only once.
+3. Choose your iPhone at the top and press Run. The phone asks you to switch on *Developer Mode* (Settings › Privacy & Security)
+   and, with a free Apple ID, to trust your certificate (Settings › General › VPN & Device Management).
+
+With a free Apple ID the app works for 7 days, then has to be installed again.
 `ios/tests/run.sh` checks the app's rules on the Mac. Add `PHOTO.jpg "a question"` or `VIDEO.mp4` to try the AI too.
 
 ## How it works
