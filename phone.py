@@ -64,10 +64,11 @@ class SecureServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address, handler, context):
-        self.context = context
+        self.context, self.knock = context, None         # knock: the last other device that reached us
         super().__init__(address, handler)
 
     def process_request_thread(self, request, client):
+        if client[0] not in ("127.0.0.1", *addresses()): self.knock = (client[0], time.time())
         try:                                             # here, so that one slow phone can't hold up the others
             request.settimeout(30)
             request = self.context.wrap_socket(request, server_side=True)
@@ -151,8 +152,12 @@ class Phone:
     def info(self):
         with self.lock:
             on, live = bool(self.server), bool(self.code) and time.time() < self.until
-            url, ips = f"https://{self.name}:{self.port}", addresses()
-            out = dict(on=on, url=url, other=f"https://{ips[0]}:{self.port}" if ips else None, code=self.code if on and live else None,
+            # the number address first: many phones, above all Android ones, can't find a computer by its name
+            named, ips = f"https://{self.name}:{self.port}", addresses()
+            url = f"https://{ips[0]}:{self.port}" if ips else named
+            knock = self.server.knock if on else None
+            out = dict(on=on, url=url, other=named if ips else None, wifi=bool(ips),
+                       knock=knock[0] if knock and time.time() - knock[1] < 120 else None, code=self.code if on and live else None,
                        devices=[{k: d[k] for k in ("id", "name", "added")} for d in self.saved["devices"]])
             if out["code"]:
                 q = cv2.QRCodeEncoder.create().encode(f"{url}/#{self.code}")

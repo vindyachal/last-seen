@@ -39,11 +39,22 @@ open and Last Seen running.
 1. On the Mac, press **Use on phone**. Scan the code with the phone's camera and open the link.
 2. The phone warns that it doesn't know this Mac. That is expected: the certificate was made on your Mac, not bought from a
    company. iPhone: *Show Details*, then *visit this website*. Android: *Advanced*, then *Proceed*.
+   If the page doesn't load at all, check that the phone is on the same Wi-Fi (not mobile data or a guest network) and that
+   any VPN is off. Some routers block devices from seeing each other: look for "AP isolation" or "client isolation".
 3. For an icon, open **Put Last Seen on your home screen** on the phone page and follow the steps.
 
 Phone use is off until you press the button. A phone needs a 6-digit code once; a code works for 10 minutes, once, and is
 cancelled after 5 wrong tries. *Remove* disconnects a phone at once. It doesn't work away from home. Don't open port 8766
 on your router: this is made for a home network, not for the internet.
+
+## iPhone app (first test)
+
+`ios/` holds a small app that takes one photo and answers questions about it, with the AI running on the iPhone itself. No Mac or
+internet is needed after the first download (1.6 GB). It doesn't do videos, memories or voice yet.
+
+You need Xcode 27 and an iPhone with iOS 18 or later. Run `ios/setup.sh`, open `ios/LastSeen.xcodeproj`, choose your team under
+*Signing & Capabilities*, and press Run. With a free Apple ID the app works for 7 days, then has to be installed again.
+`ios/tests/run.sh PHOTO.jpg "a question"` runs the same AI code on the Mac.
 
 ## How it works
 

@@ -214,6 +214,8 @@ let phoneTimer = 0;
 function phoneShow(p) {
   $('pairing').hidden = !p.code; if (p.code && $('qr').src !== p.qr) $('qr').src = p.qr;
   $('bycode').replaceChildren(...(p.code ? ['Or open ', el('b', { textContent: p.url }), ' and type ', el('b', { textContent: p.code.slice(0, 3) + ' ' + p.code.slice(3) }), ...(p.other ? [`. If that address doesn't open, use ${p.other}`] : []), '.'] : []));
+  $('knock').className = p.knock ? 'yes' : ''; $('knock').hidden = !p.code;
+  $('knock').textContent = p.wifi === false ? 'This Mac isn\'t on a Wi-Fi network. Connect it first.' : p.knock ? `A phone reached this Mac (${p.knock}). Accept the warning on the phone to go on.` : 'Waiting for your phone. If its page doesn\'t load, check that it is on this Mac\'s Wi-Fi, not mobile data or a guest network, and that any VPN is off.';
   $('newcode').hidden = !!p.code; $('newcode').textContent = p.devices.length ? 'Connect another phone' : 'Show a new code';
   $('devices').replaceChildren(...p.devices.map(d => el('p', {}, el('span', { textContent: `✓ ${d.name}, connected ${d.added}` }), el('button', { type: 'button', textContent: 'Remove', onclick: () => phoneDo('forget', d.id) }))));
 }

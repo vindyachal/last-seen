@@ -238,6 +238,8 @@ class OnAPhone(unittest.TestCase):
         self.phone.turn_on(); self.assertEqual(self.call("/api/status", cookie=cookie)[0], 200)
     def test_qr_code_opens_the_right_page(self):
         import base64; self.phone.new_code(); i = self.phone.info(); img = s.cv2.imdecode(np.frombuffer(base64.b64decode(i["qr"].split(",")[1]), np.uint8), 0)
-        self.assertEqual(s.cv2.QRCodeDetector().detectAndDecode(img)[0], f"https://{phone.host_name()}:{self.phone.port}/#{i['code']}")
+        self.assertEqual(s.cv2.QRCodeDetector().detectAndDecode(img)[0], f"{i['url']}/#{i['code']}")
+        if phone.addresses(): self.assertIn(phone.addresses()[0], i["url"])
+        self.assertIsNone(i["knock"]); self.phone.server.knock = ("192.168.1.50", time.time()); self.assertEqual(self.phone.info()["knock"], "192.168.1.50"); self.phone.server.knock = None
 
 if __name__ == "__main__": unittest.main()
